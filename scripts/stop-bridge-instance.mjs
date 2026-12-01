@@ -10,7 +10,7 @@
 //   ② 控制台端口（config.json 的 consolePort）的监听者 —— 必须与 ① 是同一个 PID。
 // 任何一条对不上就**拒绝结束**并返回非零，而不是“猜一个最像的进程杀掉”。
 //
-// 纯决策函数 `planStop()` 不碰真实进程，回归见 scripts/test-restart-instance.mjs。
+// planStop() computes the stop plan without touching running processes.
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';

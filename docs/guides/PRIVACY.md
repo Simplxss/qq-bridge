@@ -61,7 +61,7 @@ npm run privacy-scan:history
     { "name": "我的真实群号", "pattern": "1001[0-9]{6}", "flags": "" }
   ],
   "denyFiles": ["notes/", "*.private.md"],
-  "allowPaths": ["docs/guides/VOICE.md", "scripts/console-ui-"]
+  "allowPaths": ["docs/guides/VOICE.md"]
 }
 ```
 

@@ -1,5 +1,7 @@
 # qq-bridge · Lagrange.Milky
 
+Current repository (fork): [Simplxss/qq-bridge](https://github.com/Simplxss/qq-bridge)
+
 Connect QQ group and private chats to DeepSeek Harness (DSH) through Lagrange.Milky. The bridge retains its conversation management, personas, memory, allowlists, rate limits, auditing, and local media handling. The QQ gateway is deployed and logged in independently; this project communicates with it only through the Lagrange.Milky HTTP API and Event WebSocket.
 
 ## Requirements
@@ -57,8 +59,6 @@ This command only recovers a confirmed stale process lock; it does not delete th
 
 ```sh
 npm run check:milky   # Read-only HTTP / WS handshake against the configured gateway
-npm run test:milky    # Local mocked protocol smoke test
-npm run test:audit    # Offline audit regression subset
 npm run privacy-scan  # Privacy scan
 ```
 

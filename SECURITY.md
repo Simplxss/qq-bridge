@@ -11,7 +11,7 @@ qq-bridge 会接触本机 Lagrange.Milky API 令牌、DSH 会话 Cookie 与控�
 
 请用 GitHub 的私密漏洞上报：
 
-> <https://github.com/Derpyu520/qq-bridge/security/advisories/new>
+> <https://github.com/Simplxss/qq-bridge/security/advisories/new>
 
 在这个页面里写清楚：影响版本、复现步骤、影响面（能读到什么/能做什么）、以及你建议的修法（如果有）。
 不要求你先写好补丁。
@@ -23,7 +23,7 @@ qq-bridge 会接触本机 Lagrange.Milky API 令牌、DSH 会话 Cookie 与控�
 这是一个单人维护的项目。**没有 SLA、没有 72 小时承诺**。承诺只有一条：
 只要报告有效，修完之后会在 release notes 里写明，并在 advisory 里登记你的贡献（除非你要求匿名）。
 
-- 受支持版本：**最新一个 release 线**，具体版本以 [GitHub Releases](https://github.com/Derpyu520/qq-bridge/releases) 为准。更早的版本只做"是否受影响"的确认，不单独发补丁。
+- 受支持版本：**最新一个 release 线**，具体版本以 [GitHub Releases](https://github.com/Simplxss/qq-bridge/releases) 为准。更早的版本只做"是否受影响"的确认，不单独发补丁。
 - 已公开讨论过、上游已有 CVE 的依赖问题：走 Dependabot，不必单独上报。
 
 ---
@@ -63,7 +63,7 @@ qq-bridge 会接触本机 Lagrange.Milky API 令牌、DSH 会话 Cookie 与控�
 
 This project handles local Lagrange.Milky API tokens and DSH session cookies. Please
 report security issues **privately** via
-[GitHub Security Advisories](https://github.com/Derpyu520/qq-bridge/security/advisories/new) —
+[GitHub Security Advisories](https://github.com/Simplxss/qq-bridge/security/advisories/new) —
 never in a public issue, and never with live tokens or real QQ numbers.
 
 In scope: credential leakage, privilege escalation (confused deputy / auth bypass), SSRF, breaking the

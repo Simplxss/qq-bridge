@@ -11,25 +11,17 @@
 ## 怎么验证的
 
 <!--
-必填。至少贴出：
-  npm run test:audit
-  → Audit suite: N/N scripts passed.
+请写明实际执行的检查与结果。
 
 涉及活 DSH / Lagrange.Milky 的改动，额外说明实际验证范围；如果没有真实环境，请明确标注未做联调。
 -->
 
-```
-Audit suite: / scripts passed.
-```
-
 ## 自查
 
-- [ ] 跑过 `npm run test:audit`，结果写在上面
 - [ ] 跑过 `npm run privacy-scan`（没有新增命中；历史命中和误报已逐项说明）
-- [ ] 新增行为带了回归脚本，**并已加进 `scripts/test-audit.mjs` 的清单**
 - [ ] 没有提交 token / Cookie / 真实 QQ 号 / 群号 / 本机绝对路径 / `state/`
 - [ ] 行为变更（配置项、工具名、端点、默认值）已同步更新 README 或 `docs/`
-- [ ] 没有绕过 [RULES.md](https://github.com/Derpyu520/qq-bridge/blob/main/RULES.md) 的设计不变量（尤其 L6 / L7）
+- [ ] 没有绕过 [RULES.md](https://github.com/Simplxss/qq-bridge/blob/main/RULES.md) 的设计不变量（尤其 L6 / L7）
 
 ## 破坏性变更 / 需要使用者做什么
 

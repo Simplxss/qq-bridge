@@ -1,5 +1,7 @@
 # qq-bridge · Lagrange.Milky
 
+当前维护仓库（fork）: [Simplxss/qq-bridge](https://github.com/Simplxss/qq-bridge)
+
 通过 Lagrange.Milky 将 QQ 群聊和私聊接入 DeepSeek Harness（DSH）。项目保留会话管理、角色、人设、记忆、白名单、限流、审计与本地媒体处理能力。QQ 网关由使用者独立部署和登录；本项目只通过 Lagrange.Milky 的 HTTP API 与 Event WebSocket 通信。
 
 ## 环境
@@ -57,8 +59,6 @@ node scripts/recover-milky-lock.mjs --confirm-stopped
 
 ```sh
 npm run check:milky   # 对真实网关执行只读 HTTP / WS 握手检查
-npm run test:milky    # 本地模拟协议烟测
-npm run test:audit    # 离线审计回归子集
 npm run privacy-scan  # 隐私扫描
 ```
 

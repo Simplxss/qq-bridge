@@ -13,27 +13,24 @@ QQ 网关传输层以 Lagrange.Milky 为唯一实现。协议相关改动应同�
 ## 2. 本地准备
 
 ```bat
-git clone https://github.com/Derpyu520/qq-bridge.git
+git clone https://github.com/Simplxss/qq-bridge.git
 cd qq-bridge
 npm ci
 ```
 
 将 `config.example.json` 复制为 `config.json`，配置 Lagrange.Milky、DSH、白名单和本机令牌。不要提交真实配置或 `state/`。
 
-## 3. 检查与回归
+## 3. 检查
 
 | 命令 | 环境要求 | 说明 |
 | --- | --- | --- |
-| `npm run test:audit` | 离线，无需 QQ / DSH | 兼容审计回归子集 |
-| `npm run test:milky` | 离线 | Milky HTTP / WS mock 协议烟测 |
 | `npm run privacy-scan` | 无需额外环境 | 扫描 token、本机路径、真实 QQ 号/群号（CI 会运行） |
 | `npm run privacy-scan:history` | 需要完整 clone | 追加扫描 Git 历史 |
-| `npm run verify:adaptation` | **需要运行中的 DSH** | DSH API 与 preset 适配检查 |
 | `npm run check:milky` | **需要可访问的 Lagrange.Milky** | 真实 HTTP 身份与 WS 握手，只读，不发送消息 |
-| `npm run test:mcp-servers` | 离线 | MCP server 工具清单 |
-| `node src/self-test.js` | 需要 DSH | DSH 会话、prompt 与事件流检查 |
 
 `privacy-scan` 的本机规则文件 `scripts/privacy-rules.json` 不进仓库。没有该文件时只使用内置默认规则；本机规则会在默认规则之上追加。
+
+本仓库不再携带自动化测试套件。修改后请检查语法、配置和实际部署行为，并同步更新相关文档。
 
 ## 4. 提交 PR
 
@@ -44,7 +41,6 @@ npm ci
 3. 做过哪些检查，以及哪些检查因环境限制没有执行；
 4. 是否需要更新配置、重启 DSH 或重新运行安装脚本。
 
-新增行为应补充相应回归，并加入 `scripts/test-audit.mjs`（如适合该审计子集）。配置、协议、工具名或权限边界变化时，同步更新 README、`docs/` 和 `config.example.json`。
 
 不要提交真实 QQ 号 / 群号 / 昵称、token、密钥、本机绝对路径、`state/` 或 `node_modules/`。
 

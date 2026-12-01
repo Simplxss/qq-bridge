@@ -92,7 +92,5 @@ preset 的工具注册期隐藏和执行期白名单由 `plugins/qq-agent-preset
 ## 8. 检查命令
 
 - `npm run check:milky`：连接配置的真实网关，执行只读 HTTP 身份与 WebSocket 握手检查。
-- `npm run test:milky`：本地 mock 协议回归，不代表真实 QQ 收发验证。
-- `npm run test:audit`：执行审计子集中的离线回归。
 
 以上命令会执行运行时检查或测试；仅需静态审查时，不应运行它们。

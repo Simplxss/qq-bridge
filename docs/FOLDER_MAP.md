@@ -30,12 +30,8 @@
 | `check-milky-status.mjs` | 对配置的 Milky 网关执行只读 HTTP / WS 握手检查 |
 | `recover-milky-lock.mjs`、`stop-bridge-instance.mjs` | 由操作者确认进程状态后恢复锁或停止本机实例 |
 | `send-*.mjs` | 手动诊断或发送工具；可能连接真实网关或发送真实消息，运行前核对目标 |
-| `probe-*.mjs`、`verify-*.mjs` | DSH 兼容性探针与适配检查；部分需要活的 DSH |
-| `test-*.mjs` | 自动化回归；`scripts/test-audit.mjs` 列出审计子集 |
-| `console-ui-*` | 控制台离线 fixture、契约和预览 |
 | `privacy-scan.mjs` | 工作树与 Git 历史隐私扫描 |
 | `diagnose-acl.mjs`、`harden-state-acl.mjs` | Windows ACL 诊断与收紧 |
-| `dsh-modules.mjs`、`dsh-tool-names.mjs` | DSH 模块与工具名对账共享实现 |
 
 ## 三、配置与状态
 
@@ -47,4 +43,5 @@
 
 ## 四、检查原则
 
-修改协议、权限、配置或 DSH 工具面时，优先检查对应源码、相对导入、配置模板、preset 与文档是否一致。`npm run check:milky` 会连接真实网关；`npm run test:milky` 和 `npm run test:audit` 会执行回归，不属于纯静态检查。
+
+修改后检查源码语法、相对导入、配置和 preset 是否一致。`npm run check:milky` 会连接真实网关。
