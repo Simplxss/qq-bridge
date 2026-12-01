@@ -55,10 +55,10 @@ body:
       required: true
 
   - type: input
-    id: snowluma-version
+    id: milky-version
     attributes:
-      label: SnowLuma 版本
-      placeholder: 1.14.20
+      label: Lagrange.Milky 版本
+      placeholder: main / commit hash
     validations:
       required: false
 

@@ -12,9 +12,10 @@
 //
 // 设计：默认走 qq-bridge 的 /api/send/voice —— 白名单、限流、审计、发送链路都在桥接里，
 // 与 AI 用的工具完全同一条路径（避免 CLI 成为绕过闸门的后门）。
-// `--direct` 可绕过桥接直连 SnowLuma，仅用于桥接没启动时的应急排查。
+// Sending always uses bridge authorization.
 import fs from 'node:fs';
 import path from 'node:path';
+import { verifiedMilkyClient } from '../src/milky/operator-client.js';
 import { fileURLToPath } from 'node:url';
 import {
   describeAudio, formatBytes, formatDuration, inspectAudio, listAudioFiles,
@@ -63,13 +64,13 @@ function loadConfig() {
 }
 
 const cfg = loadConfig();
-const httpUrl = String(val('snowluma', cfg.snowluma?.httpUrl || 'http://127.0.0.1:3000')).replace(/\/+$/, '');
-const accessToken = String(val('token', cfg.snowluma?.accessToken || ''));
+const httpUrl=String(process.env.MILKY_BASE_URL??cfg.milky?.baseUrl??'http://127.0.0.1:3000');
+const accessToken=String(process.env.MILKY_ACCESS_TOKEN??cfg.milky?.accessToken??'');
 const consolePort = Number(val('console-port', cfg.consolePort)) || 3100;
 const consoleToken = String(
   val('console-token', cfg.consoleToken || process.env.QQ_CONSOLE_TOKEN || readConsoleTokenFile() || '')
 ).trim();
-const voiceDir = path.resolve(val('voice-dir', cfg.voice?.dir ? path.resolve(ROOT, cfg.voice.dir) : path.join(ROOT, 'audio')));
+const voiceDir = path.resolve(val('voice-dir', cfg.socialV2?.voice?.dir ? path.resolve(ROOT, cfg.socialV2.voice.dir) : path.join(ROOT, 'audio')));
 const revealToken = has('reveal-token');
 const quiet = has('q') || has('quiet');
 
@@ -85,26 +86,13 @@ const maskToken = (t) => (t ? '(已配置)' : '(未配置)');
 const out = (...a) => { if (!quiet) console.log(...a); };
 const fail = (msg, code = 1) => { console.error(`❌ ${msg}`); process.exit(code); };
 
-// ── OneBot 直连（用于 list/status/check 的只读查询；发送默认走桥接） ─────────
-async function onebot(action, params = {}, { timeoutMs = 15000 } = {}) {
-  const res = await fetch(`${httpUrl}/${action}`, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      ...(accessToken ? { authorization: `Bearer ${accessToken}` } : {})
-    },
-    body: JSON.stringify(params),
-    signal: AbortSignal.timeout(timeoutMs)
-  });
-  if (res.status === 426) {
-    throw new Error(`HTTP 426：httpUrl 指向了 WebSocket 端口，请检查 config.json 的 snowluma.httpUrl（当前 ${httpUrl}）`);
-  }
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const body = await res.json().catch(() => ({}));
-  if (body.status !== 'ok' || body.retcode !== 0) {
-    throw new Error(`OneBot ${action} 失败: retcode=${body.retcode} ${body.wording ?? ''}`.trim());
-  }
-  return body.data;
+// Native read-only API, no direct send bypass.
+async function milkyRead(action) {
+ const {api,login}=await verifiedMilkyClient(ROOT,cfg);
+ if(action==='get_login_info')return {...login,user_id:login.uin};
+ if(action==='get_group_list')return api.getGroupList();
+ if(action==='get_friend_list')return api.getFriendList();
+ throw new Error('Unsupported Milky CLI action');
 }
 
 async function bridgeApi(pathname, init = {}) {
@@ -159,8 +147,8 @@ function isAllowedKey(key) {
 
 async function fetchTargets() {
   const [groups, friends] = await Promise.all([
-    onebot('get_group_list').catch((e) => ({ __error: e.message })),
-    onebot('get_friend_list').catch((e) => ({ __error: e.message }))
+    milkyRead('get_group_list').catch((e) => ({ __error: e.message })),
+    milkyRead('get_friend_list').catch((e) => ({ __error: e.message }))
   ]);
   const g = Array.isArray(groups) ? groups : [];
   const f = Array.isArray(friends) ? friends : [];
@@ -217,14 +205,14 @@ async function cmdList() {
   try {
     t = await fetchTargets();
   } catch (error) {
-    fail(`无法访问 SnowLuma（${httpUrl}）：${error?.message ?? error}\n   请先启动 SnowLuma（config.json 的 snowluma.launcherPath）。`);
+    fail(`无法访问 Milky（${httpUrl}）：${error?.message ?? error}\n   请先启动 Milky（config.json 的 milky.baseUrl）。`);
   }
   const a = allowedSet();
   const mark = (kind, id) => {
     const allowed = isAllowedKey(`${kind}:${id}`);
     return allowed ? '✅ 可发' : '⛔ 白名单外';
   };
-  console.log(`SnowLuma: ${httpUrl}`);
+  console.log(`Milky: ${httpUrl}`);
   console.log(`\n【群聊】${t.groups.length} 个`);
   if (t.groupsError) console.log(`  ⚠️ get_group_list 失败：${t.groupsError}`);
   for (const g of t.groups) {
@@ -268,23 +256,23 @@ async function cmdListVoice() {
 
 async function cmdStatus() {
   console.log(`配置文件：${CONFIG_PATH}`);
-  console.log(`  snowluma.httpUrl   = ${httpUrl}`);
-  console.log(`  snowluma.accessToken = ${revealToken ? accessToken : maskToken(accessToken)}`);
+  console.log(`  milky.baseUrl   = ${httpUrl}`);
+  console.log(`  milky.accessToken = ${revealToken ? accessToken : maskToken(accessToken)}`);
   console.log(`  桥接控制台         = http://127.0.0.1:${consolePort}`);
   console.log(`  consoleToken       = ${revealToken ? consoleToken : maskToken(consoleToken)}`);
   console.log(`  语音库目录         = ${voiceDir}`);
   try {
-    const login = await onebot('get_login_info');
-    console.log(`\n✅ SnowLuma 在线：${login.user_id} (${login.nickname ?? ''})`);
+    const login = await milkyRead('get_login_info');
+    console.log(`\n✅ Milky HTTP 身份已验证：${login.user_id} (${login.nickname ?? ''})`);
   } catch (error) {
-    console.log(`\n❌ SnowLuma 不可达：${error?.message ?? error}`);
+    console.log(`\n❌ Milky 不可达：${error?.message ?? error}`);
   }
   try {
     const st = await bridgeApi('/api/status');
     console.log(`✅ 桥接在线：mode=${st.mode ?? '?'} role=${st.role ?? '?'} dshReady=${st.dshReady ?? '?'} paused=${st.socialV2Paused ?? '?'}`);
   } catch (error) {
     console.log(`⚠️ 桥接不可达（http://127.0.0.1:${consolePort}）：${error?.message ?? error}`);
-    console.log('   → 发送语音需要桥接在线（它负责白名单/限流/审计）。应急可用 --direct 直连网关（无闸门）。');
+    console.log('   → 发送语音需要桥接在线（它负责白名单/限流/审计）。请启动桥接后重试。');
   }
 }
 
@@ -307,18 +295,7 @@ async function cmdCheck() {
   if (info.formatName) console.log(`  容器：${info.formatName}`);
   for (const w of info.warnings ?? []) console.log(`  ⚠️ ${w}`);
   if (!info.ok) fail(info.error);
-  if (has('transcode-test')) {
-    console.log('\n正在让 SnowLuma 把音频转成 SILK→mp3（验证网关转码链路）…');
-    const t0 = Date.now();
-    try {
-      const data = await onebot('get_record', { file: r.path, out_format: 'mp3' }, { timeoutMs: 120000 });
-      const b64 = data?.base64 ?? '';
-      console.log(`✅ 网关转码成功：${((b64.length * 3) / 4 / 1024).toFixed(1)} KB mp3，耗时 ${((Date.now() - t0) / 1000).toFixed(1)}s`);
-    } catch (error) {
-      console.log(`⚠️ 网关转码验证失败：${error?.message ?? error}`);
-      console.log('   （get_record 主要面向「收到的语音」缓存；发送路径仍可能正常，可用 send --dry-run 验证）');
-    }
-  }
+  if(has('transcode-test')) console.log('Milky 无原生转码测试 API，仅验证本地音频。');
   console.log('\n✅ 音频可用于发送');
 }
 
@@ -377,21 +354,9 @@ async function cmdSend() {
     console.log('DRY-RUN：未发送。去掉 --dry-run 即真发。');
     return;
   }
-  if (!allowed && !has('direct')) {
-    fail(`目标 ${target.key} 不在白名单（config.json allow.groups/allow.private）。\n   要么把目标加进白名单，要么（仅排查用）加 --direct 绕过桥接直连网关。`);
-  }
-
-  const useDirect = has('direct');
+  if (!allowed) fail('目标不在桥接白名单');
   let result;
-  if (useDirect) {
-    console.log('⚠️  --direct：绕过桥接直连 SnowLuma（不做白名单/限流/审计）');
-    const action = target.kind === 'private' ? 'send_private_msg' : 'send_group_msg';
-    const params = target.kind === 'private'
-      ? { user_id: Number(target.id), message: [{ type: 'record', data: { file: r.path } }] }
-      : { group_id: Number(target.id), message: [{ type: 'record', data: { file: r.path } }] };
-    const data = await onebot(action, params, { timeoutMs: 180000 });
-    result = { ok: true, direct: true, messageId: data?.message_id ?? null };
-  } else {
+  {
     try {
       result = await bridgeApi('/api/voice/send', {
         method: 'POST',
@@ -411,13 +376,13 @@ async function cmdSend() {
       });
     } catch (error) {
       if (error?.status === 404) {
-        fail('桥接还没有 /api/voice/send 端点（需要重启桥接加载新版本 bridge.js）。\n   临时可用 --direct 直连网关发送。');
+        fail('桥接还没有 /api/voice/send 端点（需要重启桥接加载新版本 bridge.js）。\n   请启动桥接后重试。');
       }
       fail(`发送失败：${error?.message ?? error}`);
     }
   }
 
-  console.log(`✅ 已作为语音发出（messageId=${result?.messageId ?? '未知'}${result?.direct ? '，直连模式' : ''}）`);
+  console.log(`✅ 已作为语音发出（messageId=${result?.messageId ?? '未知'}）`);
   if (result?.detail) console.log(`   ${result.detail}`);
   if (result?.audioProcessing && result.audioProcessing !== '原始音量') {
     console.log(`   🔊 ${result.audioProcessing}`);
@@ -431,7 +396,7 @@ async function cmdSend() {
 }
 
 function usage() {
-  console.log(`把准备好的音频当 QQ 语音发送（SnowLuma / OneBot）
+  console.log(`把准备好的音频当 QQ 语音发送（Lagrange.Milky）
 
 用法：
   node scripts/send-voice.mjs list                       列出可发的群聊/私聊（含白名单状态）
@@ -449,12 +414,12 @@ send 选项：
   --volume 2       音量倍数（0.1~4，1 = 原样）；手机外放听不清就调到 2~3
   --normalize      智能音量：按 EBU R128 把整体响度拉到目标（录音忽大忽小时最有效）
   --loudness loud  智能音量档位：quiet(-20) / normal(-16) / loud(-13)，默认 normal
-  --no-verify      跳过发送后的回读校验（默认会 get_msg 回读确认语音段真的落地）
-  --transcript     额外索取 QQ 转写文本（只有"收到的"语音才有，自己发的一般为空）
-  --voice-dir DIR  指定语音库目录（默认 config.voice.dir 或 <repo>/audio）
+  --no-verify      跳过发送后的回读校验（默认会 get_message 回读确认语音段真的落地）
+  --transcript     当前 Milky 不支持（兼容参数）
+  --voice-dir DIR  指定语音库目录（默认 config.socialV2.voice.dir 或 <repo>/audio）
   --max-seconds N  时长上限（默认 300）
   --max-bytes N    体积上限（默认 20MiB）
-  --direct         ⚠️ 绕过桥接直连 SnowLuma（无白名单/限流/审计，仅应急排查）
+  所有发送均经桥接权限与白名单检查
   --reveal-token   在 status 里显示完整令牌（默认打码）
 `);
 }

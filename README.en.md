@@ -1,114 +1,72 @@
-# qq-bridge
+# qq-bridge · Lagrange.Milky
 
-> [!IMPORTANT]
-> **This project was archived on 2026-11-18.**
->
-> The upstream SnowLuma project has stopped public distribution, and its runtime is no longer available. qq-bridge is therefore unmaintained and archived (the repository is read-only). Existing deployments may keep running until they become incompatible, but there will be no new-install support, compatibility updates, or security fixes. See [SUNSET.md](SUNSET.md) and the [archive announcement](https://github.com/Derpyu520/qq-bridge/issues/180).
+Connect QQ group and private chats to DeepSeek Harness (DSH) through Lagrange.Milky. The bridge retains its conversation management, personas, memory, allowlists, rate limits, auditing, and local media handling. The QQ gateway is deployed and logged in independently; this project communicates with it only through the Lagrange.Milky HTTP API and Event WebSocket.
 
-[中文](README.md) · [Setup guide](docs/guides/DSH_SETUP.md) · [Issues](https://github.com/Derpyu520/qq-bridge/issues)
+## Requirements
 
-A local message bridge that forwards message events and AI replies between the **OneBot v11 interfaces provided by SnowLuma** and [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness).
+- Windows 10 / 11.
+- Node.js 22.13+ (use a newer version if required by your DSH release).
+- A separately deployed and logged-in Lagrange.Milky instance with HTTP API and Event WebSocket enabled.
+- A working DSH instance with its URL and authentication configured.
+- FFmpeg / ffprobe when image or audio processing requires them.
 
-Final release: `v0.2.2-final` (GitHub release; repository archived), targeting DSH `0.2.2-rc.1`.
+## Configure and start
 
-> [!IMPORTANT]
-> **qq-bridge is independently maintained. It is not a SnowLuma subproject and is not affiliated with SnowLuma, DeepSeek, or Tencent / QQ.**
-> It communicates through the **OneBot v11 interfaces** exposed by SnowLuma. The bridge and the SnowLuma backend are deployed and maintained independently, without affiliation, partnership, or endorsement. OneBot v11 is a public protocol, not a proprietary SnowLuma protocol.
->
-> **Terminology and boundaries**: qq-bridge does not inject into or hook the QQ or SnowLuma processes, and does not modify SnowLuma itself or its native components. It does read local OneBot configuration and access tokens, connects to the OneBot interfaces, and patches the local `@snowluma/sdk` installation for ESM imports during `npm install`. “Persona injection” means adding text to prompts, while “prompt injection” means attacks from untrusted content. Upstream `[Hook]` entries refer only to SnowLuma's integration mechanism, not to qq-bridge.
+Copy `config.example.json` to `config.json` and configure the deployment-specific values. At minimum:
 
-```text
-QQ ↔ SnowLuma ↔ qq-bridge ↔ DeepSeek Harness ↔ Model provider
-             OneBot v11
+```json
+{
+  "milky": {
+    "baseUrl": "http://127.0.0.1:3000",
+    "accessToken": "",
+    "expectedSelfId": null,
+    "allowRemote": false
+  }
+}
 ```
 
-## Features
+Also configure DSH authentication, QQ allowlists, the owner account, and the console token. `MILKY_BASE_URL` and `MILKY_ACCESS_TOKEN` can override the gateway URL and token. Remote gateway access is denied by default; enabling it requires `milky.allowRemote: true` and HTTPS by default.
 
-| Use case | Capability |
-| --- | --- |
-| Message bridge | Separate sessions for groups and private chats; text, images, stickers, and quoted replies |
-| Chat and simulation | Regular chat (`chat`), two generations of social simulation (`reserved` / `reserved2`), and custom roles |
-| Personal assistant | `closed-agent` grants full DSH tools in owner-only private chats; enable with care |
-| Local management | Console for modes, allowlists, approvals, logs, and model usage |
+When upgrading from an earlier bridge release, stop both services, back up and move the old `state/` directory, then start with fresh account-bound state. Do not merge old session state or message indexes into the new account binding. Upgrades of an already-running Milky deployment should retain its account marker and message index.
 
-## Quick start
-
-Use **Windows 10 / 11 and Node.js ≥ 22.13** (≥24.9 when DSH 0.2.2 runs on the same machine), with these two services running separately:
-
-- **DSH Web**: validation records cover `0.2.2-rc.1` (previous: `0.2.1-rc.2`). See [compatibility](docs/guides/DSH_SETUP.md#兼容范围) for other versions.
-- **SnowLuma**: follow the [upstream instructions](https://github.com/SnowLuma/SnowLuma) to install, start, and sign in. Enable its OneBot **WebSocket server** and **HTTP API**.
-
-### 1. Get the project
-
-Run in PowerShell:
-
-```powershell
-git clone https://github.com/Derpyu520/qq-bridge.git
-cd qq-bridge
-npm install
-Copy-Item config.example.json config.json
-```
-
-`main` is the release branch; `dev` is for development and testing.
-
-### 2. Configure
-
-Edit `config.json` and check at least these fields:
-
-| Field | Value |
-| --- | --- |
-| `dsh.baseUrl` | DSH Web address, default `http://127.0.0.1:3080`; select a provider and model available in DSH |
-| `dsh.provider` / `model` / `reasoningEffort` | Provider, model, and reasoning effort; use an effort advertised by the DSH model catalog, or `none` to omit the field and follow the model default |
-| `snowluma.wsUrl` / `httpUrl` | OneBot WebSocket / HTTP addresses, for example `ws://127.0.0.1:3001` / `http://127.0.0.1:3000`; keep the ports separate |
-| `snowluma.accessToken` / `homeDir` | Your token and SnowLuma installation directory; when HTTP and WS use different tokens, the bridge must be able to discover both from that directory |
-| `ownerQQ` | Your administrator QQ ID |
-| `allow.private` / `allow.groups` | Allowed QQ IDs / group IDs; empty allowlists accept no conversations by default |
-
-When running on the same machine, normally leave `dsh.authToken` empty so the bridge authenticates using local DSH credentials. See the [setup guide](docs/guides/DSH_SETUP.md) for details and troubleshooting.
-
-### 3. Install DSH plugins
-
-```powershell
+```sh
+npm ci
 node scripts/setup-dsh.mjs
-```
-
-This installs the chat presets and MCP tools into DSH. **It is required for a fresh installation.** Restart DSH afterwards. For profiles other than `web`, see the [setup guide](docs/guides/DSH_SETUP.md#安装步骤).
-
-### 4. Start and test
-
-```powershell
+# Restart DSH to reload the qq / qq-host MCP servers and presets.
 npm start
 ```
 
-Open the [local console](http://127.0.0.1:3100) and enter the console token. Automatically generated tokens are stored in `state/console-token`; if `consoleToken` is set in `config.json`, use that value instead. Startup logs do not print the token. New installations default to second-generation simulation (`reserved2`), which speaks selectively; switch to `chat` for an initial message test from an allowed conversation.
+The console listens on `http://127.0.0.1:3100` by default. If a crash leaves a lock behind, stop every bridge instance and supervisor before running:
 
-On Windows, `start.bat` also runs the bridge with automatic restart. Closing its window stops it.
-
-## Documentation and development
-
-Most detailed documentation is currently in Chinese.
-
-| Task | Documentation |
-| --- | --- |
-| Install, upgrade, or troubleshoot | [DSH setup](docs/guides/DSH_SETUP.md) |
-| Modes, permissions, and commands | [Usage rules](RULES.md) |
-| Model usage and cost estimates | [Usage dashboard](docs/guides/TOKEN_USAGE_CONSOLE.md) |
-| Contribute | [Contributing](CONTRIBUTING.md) · [Security baseline](docs/guides/SECURITY_BASELINE.md) |
-| Report a vulnerability | [Security policy](SECURITY.md) |
-| Find other documentation | [Documentation index](docs/README.md) |
-
-Develop on `dev` and run the offline suite before submitting a PR:
-
-```powershell
-npm run test:audit
+```sh
+node scripts/recover-milky-lock.mjs --confirm-stopped
 ```
 
-## Usage boundaries and license
+This command only recovers a confirmed stale process lock; it does not delete the message index or account marker.
 
-- Use only in conversations where participants are informed and use is permitted. Follow platform rules; using an unofficial QQ backend may lead to account restrictions.
-- DSH sends chat content to your configured model provider. Automatic slang research is enabled by default and may send extracted keywords to search services. See [NOTICE](NOTICE.md#四数据传输) for data flows and controls.
-- Protect `config.json`, `state/`, and console tokens. Keep services accessible only locally.
-- While DSH is offline, messages are queued only in memory, up to 50 per conversation. The queue is lost when the bridge exits and delivery is not guaranteed.
-- The bridge does not implement QQ login or its underlying protocol, or install, bundle, start, or stop the SnowLuma backend. It currently uses client packages including `@snowluma/sdk`; third-party terms apply separately.
+## Protocol and capability boundaries
 
-The current code is available under [PolyForm Noncommercial 1.0.0](LICENSE) for noncommercial use. Releases up to and including `v0.2.1-r1` retain their original MIT license. See [NOTICE](NOTICE.md) for third-party components, project independence, and usage risks.
+- HTTP actions use `POST /api/<action>`; events use WebSocket `/event`.
+- Message IDs are bridge-local indexes scoped by account and conversation, not native Milky sequence numbers.
+- Supported features include text, replies, group-member lookup, recall events, nudges, image and voice sending, and a conversation-scoped local sticker library.
+- Merged forwards retain a bounded summary but are not fully expanded. Native QQ favorite synchronization, speech transcription, native face-entity lookup, and outgoing `face` / `market_face` segments are outside the current feature set.
+- Media retrieval validates URLs, file sizes, and image content. Local stickers are isolated by conversation.
+- Successful HTTP identity verification or a WebSocket handshake does not prove that QQ event delivery is healthy; silence alone is not a disconnect signal.
+
+## Operations
+
+```sh
+npm run check:milky   # Read-only HTTP / WS handshake against the configured gateway
+npm run test:milky    # Local mocked protocol smoke test
+npm run test:audit    # Offline audit regression subset
+npm run privacy-scan  # Privacy scan
+```
+
+## Documentation and license
+
+- [DSH setup and troubleshooting](docs/guides/DSH_SETUP.md)
+- [Milky protocol and operations](docs/guides/MILKY_FINAL.md)
+- [Security baseline](docs/guides/SECURITY_BASELINE.md)
+- [Documentation index](docs/README.md)
+
+This project is licensed under [PolyForm Noncommercial 1.0.0](LICENSE). Third-party components and data-transfer details are documented in [NOTICE.md](NOTICE.md).

@@ -15,15 +15,6 @@
     "injectEveryNWakes": 4,
     "injectDedupeWindowMs": 8000
   },
-  "snowluma": {
-    "wsUrl": "ws://127.0.0.1:3001",
-    "httpUrl": "http://127.0.0.1:3000",
-    "accessToken": "",
-    "followDiscoveredEndpoint": true,
-    "silenceWarnMs": 600000,
-    "launcherPath": "",
-    "homeDir": ""
-  },
   "ownerQQ": null,
   "sessionCwd": "",
   "agentPreset": "qq-chat",
@@ -140,7 +131,6 @@
       "slangQuery": true,
       "slangSubmit": true,
       "getImages": true,
-      "getForwardMsg": true,
       "sendPoke": true,
       "listStickers": true,
       "getStickerImage": true,
@@ -217,7 +207,6 @@
     },
     "sticker": {
       "enabled": true,
-      "syncTtlMs": 60000,
       "maxListCount": 100,
       "includeInPrompt": true,
       "promptMaxStickers": 8,
@@ -284,5 +273,11 @@
     "maxTokens": 4096,
     "maxResults": 8,
     "timeoutMs": 35000
+  },
+  "milky": {
+    "baseUrl": "http://127.0.0.1:3000",
+    "accessToken": "",
+    "expectedSelfId": null,
+    "allowRemote": false
   }
 }

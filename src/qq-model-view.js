@@ -90,23 +90,12 @@ function isEmpty(value) {
 }
 
 function compactMedia(media, canResolveByMessage) {
-  return media.map((item, index) => {
-    if (!isRecord(item)) return item;
-    const result = { ...item };
-    // A local seq is a bridge message handle accepted by qq_get_message_images.
-    // Forwarded nodes only have messageSeq, and may not be locally resolvable:
-    // keep their transport references, even when they happen to have messageId.
-    if (canResolveByMessage) {
-      delete result.file;
-      delete result.url;
-      // Match the image tool's one-based ordering; never filter/reorder items.
-      if (result.index == null) result.index = index + 1;
-    } else if (result.file === result.url) {
-      delete result.file;
-    }
-    for (const key of ['file', 'url', 'faceId']) {
-      if (isEmpty(result[key])) delete result[key];
-    }
+  return media.map((item,index)=>{
+    if(!isRecord(item))return item;
+    const result={...item};
+    for(const k of ['file','url','resourceId','resource_id','temp_url'])delete result[k];
+    if(canResolveByMessage&&result.index==null)result.index=index+1;
+    if(isEmpty(result.faceId))delete result.faceId;
     return result;
   });
 }

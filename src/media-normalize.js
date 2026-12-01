@@ -20,7 +20,7 @@
 //
 // · **只动喂给模型的那一份**。收集表情（add_custom_face）必须用原始字节，
 //   所以归一化只接在 fetchMediaData / resolveMediaList / sticker-image 这些「给模型看」的出口，
-//   不去改 fetchOneBotImage / fetchFaceMedia 的返回值。
+//   不去改 fetchMilkyImage / fetchFaceMedia 的返回值。
 // · **动图抽帧拼图**而不是发多张图：一条消息 5 张图 = 5 次 DSH admission + 5 份 token，
 //   而 3×2 拼图信息密度更高、只算一张图（实测 4.83 MB / 200 帧 → 92 KB / 269 ms）。
 // · **能不动就不动**：小图（≤ maxModelBytes 且长边够小）原样放行，零延迟。

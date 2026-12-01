@@ -239,7 +239,7 @@ export function buildSlangContext(entries, max = 8, currentKey = '') {
     .slice(0, Math.max(1, Math.min(30, Number(max) || 8)));
   if (!confirmed.length) return '';
   const lines = confirmed.map((e) => {
-    const clean = (s) => escapeLearnerText(String(s ?? '').replace(/\[CQ:/gi, '[CQ：'));
+    const clean = (s) => escapeLearnerText(String(s ?? ''));
     let line = `- ${clean(e.content)}：${clean(e.meaning)}`;
     if (e.usage) line += `（用法：${clean(e.usage)}）`;
     if (e.example) line += `（例：${clean(e.example)}）`;

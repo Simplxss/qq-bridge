@@ -6,6 +6,6 @@ contact_links:
   - name: 🔒 报告安全漏洞（私密）
     url: https://github.com/Derpyu520/qq-bridge/security/advisories/new
     about: 不要用公开 issue 报漏洞。涉及 token 泄漏、越权、SSRF 等请走私密上报。
-  - name: 🐧 SnowLuma 本身的问题（注入失败 / 闪退 / 风控）
-    url: https://github.com/SnowLuma/SnowLuma
-    about: 桥接只通过 OneBot v11 与 SnowLuma 通信。原生 hook 挂不上、QQ 被风控属于上游问题。
+  - name: Lagrange.Milky 上游项目
+    url: https://github.com/LagrangeDev/Lagrange.Core
+    about: 网关 API、事件或登录问题请先核对 Lagrange.Milky 上游实现。

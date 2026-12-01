@@ -140,7 +140,7 @@ DSH 会话日志
 
 ```sh
 npm run test:tokens        # 账本 + 价目表单元测试（峰谷判定、幂等折叠、基线合并、压缩、容错）
-npm run test:console-ui    # 离线浏览器回归（含「令牌与花费」页渲染与下钻）
+npm run preview:console   # 手动预览控制台；当前没有与 Milky API 完全对齐的自动化浏览器回归
 ```
 
 单元测试覆盖的语义（每一条都对应一个真踩过的坑）：

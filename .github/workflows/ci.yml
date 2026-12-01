@@ -106,8 +106,6 @@ jobs:
           node-version: '24'
           cache: npm
 
-      # 注意：不能用 --ignore-scripts。postinstall 会给 @snowluma/sdk 的相对导入补 .js，
-      # 跳过它 test-snowluma-upstream-health.mjs 必然失败（上游包的 ESM 打包问题）。
       - name: npm ci
         run: npm ci
 

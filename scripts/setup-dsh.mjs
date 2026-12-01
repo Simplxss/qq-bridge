@@ -6,7 +6,7 @@
 //      （DSH 0.1.7 机制：作为 qq-agent-presets bundle 的 patch 层插入
 //        @deepseek-ai/dsh-agent-preset 行；~/.dsh/.agent-presets/ 目录已不再被读取）
 //   2. 在 DSH profile 的 cordis.patch.yml 中挂载三个 MCP server：
-//      mcp-snowluma / mcp-snowluma-host / mcp-web-search-safe
+//      mcp-qq / mcp-qq-host / mcp-web-search-safe
 //   3. 在 profile package.json 中注册两个 bundle：qq-mode-console、qq-agent-presets
 //
 // 用法：
@@ -122,14 +122,16 @@ function yamlSingleQuote(s) {
   return `'${String(s).replace(/'/g, "''")}'`;
 }
 
-// 由桥接托管的 MCP 条目 id：脚本对这三个 id 拥有所有权，可安全地按 id 增删。
-const MANAGED_MCP_IDS = ['mcp-snowluma', 'mcp-snowluma-host', 'mcp-web-search-safe'];
+// 当前由本项目管理的 MCP ID。
+// 两个历史注册 ID 仅用于清除旧 profile 中指向已删除脚本的孤儿条目，不提供对应服务。
+const STALE_MCP_IDS = ['mcp-snowluma', 'mcp-snowluma-host'];
+const MANAGED_MCP_IDS = ['mcp-qq', 'mcp-qq-host', 'mcp-web-search-safe', ...STALE_MCP_IDS];
 
 function mcpEntries() {
   const node = process.execPath;
   const servers = {
-    'mcp-snowluma': { serverName: 'snowluma', script: path.join(REPO_ROOT, 'src', 'mcp-snowluma-safe.js'), toolCallTimeoutMs: 725000 },
-    'mcp-snowluma-host': { serverName: 'snowluma-host', script: path.join(REPO_ROOT, 'src', 'mcp-host-server.js') },
+    'mcp-qq': { serverName: 'qq', script: path.join(REPO_ROOT, 'src', 'mcp-qq-safe.js'), toolCallTimeoutMs: 725000 },
+    'mcp-qq-host': { serverName: 'qq-host', script: path.join(REPO_ROOT, 'src', 'mcp-host-server.js') },
     'mcp-web-search-safe': { serverName: 'web-search-safe', script: path.join(REPO_ROOT, 'src', 'mcp-web-search-safe.js') },
   };
   let out = '# === qq-bridge MCP BEGIN ===\n';
@@ -200,7 +202,7 @@ function patchCordis({ patchFile, original, text, removed }) {
   } finally {
     fs.rmSync(temporary, { force: true });
   }
-  log(`cordis.patch.yml: MCP 条目已同步（清理旧条目 ${removed} 条，写入 ${MANAGED_MCP_IDS.length} 条）`);
+  log(`cordis.patch.yml: MCP 条目已同步（清理旧条目 ${removed} 条，写入 3 条）`);
 }
 
 /**

@@ -1,6 +1,6 @@
 # 安全策略
 
-qq-bridge 会接触本机 OneBot 接入令牌、DSH 会话 Cookie 与控制台令牌，
+qq-bridge 会接触本机 Lagrange.Milky API 令牌、DSH 会话 Cookie 与控制台令牌，
 并把群聊内容交给大模型处理。**请按"能读你账号"的标准对待本程序的任何权限缺口。**
 
 ---
@@ -39,11 +39,11 @@ qq-bridge 会接触本机 OneBot 接入令牌、DSH 会话 Cookie 与控制台�
 | **越权访问会话** | 一个群/私聊能读到另一个会话的消息、记忆或状态；`/api/status` 之类把 ownerQQ、白名单、其它群活动回给模型 |
 | **路径穿越 / 任意写** | 语音库、上传、控制台静态资源、`state/` 写入相关的路径处理 |
 | **提示注入导致的真实副作用** | 群友一句话就能让 agent 改配置、绕过白名单、往外发消息或读本机文件 |
-| **依赖供应链** | 依赖本身被投毒，或 `postinstall` 补丁被利用（见 [NOTICE.md](NOTICE.md)） |
+| **依赖供应链** | 运行时依赖或安装流程被投毒、篡改（见 [NOTICE.md](NOTICE.md)） |
 
 ## 不在范围内（Out of scope）
 
-- **SnowLuma / QQ 客户端本身的问题**（注入失败、闪退、账号风控）——那是上游项目，请报给 [SnowLuma](https://github.com/SnowLuma/SnowLuma)。
+- **Lagrange.Milky / QQ 客户端本身的问题**（登录失败、连接异常、账号风控）——应向对应上游项目报告。
 - **错误配置白名单，或显式启用 `allowAllWhenEmpty`** 导致的不安全开放——这是配置问题，见 [RULES.md](RULES.md)。
 - 需要"攻击者已经能改本机文件/已有管理员权限"才能触发的场景。
 - 缺少安全响应头、缺少 HTTPS、没有 `helmet` 之类的加固建议（本程序默认只监听 `127.0.0.1`）。
@@ -61,14 +61,14 @@ qq-bridge 会接触本机 OneBot 接入令牌、DSH 会话 Cookie 与控制台�
 
 ## English summary
 
-This project handles local OneBot access tokens and DSH session cookies. Please
+This project handles local Lagrange.Milky API tokens and DSH session cookies. Please
 report security issues **privately** via
 [GitHub Security Advisories](https://github.com/Derpyu520/qq-bridge/security/advisories/new) —
 never in a public issue, and never with live tokens or real QQ numbers.
 
 In scope: credential leakage, privilege escalation (confused deputy / auth bypass), SSRF, breaking the
 "no local execution in QQ sessions" invariant (L7), cross-session data access, path traversal, and
-prompt-injection with real side effects. Out of scope: upstream SnowLuma/QQ client bugs, and unsafe
+prompt-injection with real side effects. Out of scope: upstream Lagrange.Milky/QQ client bugs, and unsafe
 operator configuration such as enabling `allowAllWhenEmpty` or exposing local services publicly.
 
 This is a single-maintainer project: **no SLA**. Valid reports are fixed and credited in release notes.

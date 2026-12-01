@@ -5,15 +5,14 @@
 >
 > 复核后**判定兼容、因此没改**的部分在 **§3** —— “没改”同样是结论。
 >
-> 适配目标：`@deepseek-ai/dsh` **0.2.2-rc.1**（上一版适配目标 0.2.1-rc.2，
-> 记录见 [DSH_021_ADAPTATION.md](DSH_021_ADAPTATION.md)）。本文写于 2026-11-05。
+> 适配目标：`@deepseek-ai/dsh` **0.2.2-rc.1**（上一版适配目标为 0.2.1-rc.2）。本文写于 2026-11-05。
 >
 > 版本身份：本文写于 `v0.2.2-rc1`，它是 0.2.2 线第 1 个候选发布，GitHub Release 当时标记为
 > prerelease；0.2.2 线的最终归档版本为 `v0.2.2-final`。桥接的 `rc1` 与上游 DSH 的 `rc.1`
 > 是各自独立的版本身份。
 >
 > **上游行为标注**：文中“协议层/线协议/实测”等指 DSH API 的兼容性验证；
-> “本机签名密钥/Cookie 生成”等指 qq-bridge 自身的本机鉴权行为，不是 SnowLuma 或 DSH 的机制。
+> “本机签名密钥/Cookie 生成”等指 qq-bridge 自身的本机鉴权行为，不是 DSH 的机制。
 
 ---
 
@@ -105,14 +104,13 @@
   - `LOCAL_EXECUTION_TOOLS` 增加 `apply_patch`；
   - 调度面改成 `schedule_create / schedule_list / schedule_view / schedule_edit`；
   - 删除 `schedule_update / schedule_delete`。
-- [scripts/test-preset-local-tools.mjs](../../scripts/test-preset-local-tools.mjs)：与守卫保持同一份名单。
+- 当前守卫名单的权威实现为 `plugins/qq-agent-presets/qq-tool-restrict.mjs`；preset 目录中的同名文件仅作 re-export。
 - [scripts/verify-dsh-022-adaptation.mjs](../../scripts/verify-dsh-022-adaptation.mjs)：新增 `GUARD_022_NAMES` 断言。
 
 ### 2.4 怎么验证
 
 1. `npm run scan:tool-names` —— 325 个包、83 个候选名；**悬空 0 / 未覆盖危险名 0**。
-2. `node scripts/test-preset-local-tools.mjs` —— 7/7，含“守卫名单里的每个名字都是
-   DSH 真实注册的工具”。
+2. 当时的守卫名单一致性检查为 7/7，覆盖“守卫名单里的每个名字都是 DSH 真实注册的工具”。
 3. `verify:adaptation` 的 `GUARD_022_NAMES` 断言。
 4. 活体：`probe-tools.mjs qq-chat` / `qq-chat-v2` 都只调 MCP 工具、未出现本地工具调用
    （`apply_patch` / `str_replace_editor` 已补进探针正则）；它证明当前回合没有本地调用，
@@ -269,8 +267,7 @@ CI 的 audit 主 job 保留原名、跑 Node 24；另加一条 Node 22 兼容 jo
 
 ## 7. 下次 DSH 升级的增量清单
 
-沿用 [DSH_020_ADAPTATION.md §10](DSH_020_ADAPTATION.md#10-下次-dsh-升级的操作清单可复用)，
-本轮补充四条：
+本轮补充以下四条 DSH 升级检查项：
 
 1. **先看 `state/tool-restrict.log` 的 `known global tools`**：新增名字基本等于
    1 个必须补的守卫条目；别只看 `restrict ok=` 的分子——大部分名字是 scoped 工具，
@@ -294,8 +291,7 @@ CI 的 audit 主 job 保留原名、跑 Node 24；另加一条 Node 22 兼容 jo
   prerelease（不替换 stable latest）；**不**在 `main` 上直接改代码。
 - 归档版本 `v0.2.2-final` 沿用同一流程：打 tag 并发布为正式 release（Latest，非
   prerelease），随后把仓库转为只读归档。
-- 0.2.2 线使用 `rcN` 表示候选发布；旧版 `rN` 标签维持历史含义，见
-  [DSH_020 附录 H](DSH_020_ADAPTATION.md#h-版本号方案历史-rn-与当前候选发布)。
+- 0.2.2 线使用 `rcN` 表示候选发布；旧版 `rN` 标签维持历史含义，相关版本标签仅用于历史发布追溯。
 
 ---
 
@@ -317,7 +313,7 @@ CI 的 audit 主 job 保留原名、跑 Node 24；另加一条 Node 22 兼容 jo
 - 修复浏览器回归的基线漂移和图表异步等待：保留历史 24 次请求基线，新增 ACL 操作与
   语音开关独立验证，范围切换等待对应图表数据更新。
 - 发布前 CI 追查修复分条发送边界：先对整批文本预检会话令牌，命中则零外发；
-  对应回归使用固定间隔并检查 OneBot 传输记录，避免随机长间隔造成测试超时。
+  对应回归使用固定间隔并检查桥接发送记录，避免随机长间隔造成测试超时。
 
 普通执行环境验证：Node 22.23.2 和 Node 24.19.0 的 `test:audit` 均为 **58/58 脚本通过**；
 新增探针协议回归 **13/13**，权限恢复回归覆盖启动、重连、撤权及查询失败；

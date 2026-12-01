@@ -1,8 +1,8 @@
-// 语音发送的共享内核：独立工具（上级 voice-tool/ 的 voice-cli.mjs / voice-gui.mjs）与桥接都用同一套规则。
+
 //
 // 这里的函数是**纯工具**（无全局副作用、不读 config 单例），调用方把配置传进来：
-//   - voice-cli.mjs / voice-gui.mjs（在 ../voice-tool/）：直连 SnowLuma，
-//     经 `../qq-bridge/src/voice-core.js` 引本文件（唯一实现，不复制）；配置读 voice-tool/config.json
+
+
 //   - src/bridge.js：自己管白名单/限流/审计，但音频解析与 ffprobe 探测复用这里
 //
 // 关键设计：ffprobe 结果**写临时文件**而不是走 stdout 管道。
@@ -13,7 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 
-/** 网关能直接吃进去的音频扩展名（SnowLuma 会自动转 SILK）。 */
+/** 网关能直接吃进去的音频扩展名（Milky 会自动转 SILK）。 */
 export const AUDIO_EXTS = [
   '.mp3', '.wav', '.ogg', '.oga', '.opus', '.m4a', '.aac', '.flac',
   '.amr', '.silk', '.slk', '.wma', '.spx'
@@ -303,7 +303,7 @@ export function uniqueLibraryPath(voiceDir, filename) {
 
 // ── 音量调节 ────────────────────────────────────────────────────────────────
 //
-// 为什么在**本地**做：SnowLuma 只接受「音频文件」并自己转 SILK，没有音量参数
+// 为什么在**本地**做：Milky 只接受「音频文件」并自己转 SILK，没有音量参数
 // （record 段只有 file/magic/url 之类，没有增益字段）。所以音量必须在交给网关之前
 // 用 ffmpeg 调好，再把处理后的文件当普通音频发出去。
 //

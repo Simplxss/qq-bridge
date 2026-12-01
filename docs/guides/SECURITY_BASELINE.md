@@ -18,7 +18,7 @@
 | **本机其他进程 / 浏览器页面** | 能访问 `127.0.0.1`，能构造任意 HTTP 请求 | 已能读写本项目 `state/` 的主体 |
 | **DSH 侧 agent（QQ 会话）** | 拥有 MCP 工具面，但**没有**本地工具 | —— |
 
-**不在此模型的范围内**：QQ 账号本身被盗、SnowLuma 网关被攻陷、DSH 本体漏洞、
+**不在此模型的范围内**：QQ 账号本身被盗、Lagrange.Milky 网关被攻陷、DSH 本体漏洞、
 操作系统级攻击者。这些情况下本项目无法提供额外保护，README 中已声明。
 
 ---
@@ -29,7 +29,7 @@
 
 | 机制 | 位置 | 行为 |
 | --- | --- | --- |
-| 白名单 | `src/bridge.js` `allowed()` | `deny` 优先于 `allow`；两侧统一 `String()` 比较（兼容 OneBot int64 的数字/字符串差异）；allow 为空时返回 `allowAllWhenEmpty`（**默认 false**） |
+| 白名单 | `src/bridge.js` `allowed()` | `deny` 优先于 `allow`；两侧统一 `String()` 比较（兼容 Milky 数字/字符串字段差异）；allow 为空时返回 `allowAllWhenEmpty`（**默认 false**） |
 | 模式门 | `modeAllowed()` / `isSessionAllowedInCurrentMode()` | 会话 key 必须严格匹配 `^(group\|private):\d+$`；`closed-agent` 只放行 `private:<ownerQQ>` |
 | 冷会话恢复 | `sessionEvents()` + `reconcileSessionPolicies()` | 启动和每次事件流重连前，必须在线读取当前模式及 preset 清单，退役权限已失效的映射后才发送激活型 follow；查询失败或清单为空时保持冷会话未激活 |
 | 配置失败 | `loadConfig()` | `config.json` 缺失/解析失败 → **fail-fast 退出**（不是"用默认值继续跑"） |
@@ -39,21 +39,21 @@
 
 | 机制 | 位置 | 行为 |
 | --- | --- | --- |
-| 预设工具守卫 | `plugins/qq-agent-presets/qq-tool-restrict.mjs`（唯一权威实现，`dsh/agent-presets/*/qq-tool-restrict.mjs` 只是 re-export 壳） | 两道闸门：① 注册期 `tools.restrict({deny})` 把本地执行/宿主运行期工具**从模型 schema 里隐藏**（具体名单以当前守卫实现和 `npm run scan:tool-names` 对账为准）；② 执行期 `tools.guard` 精确白名单：仅 `mcp__snowluma__*` / `mcp__snowluma-host__*` / `mcp__web-search-safe__*` + `ask_user_question` / `todo_write`；空/未知名字一律拒绝；内置 `tool-web` 的 search/fetch 关闭。**每次升级 DSH 后应重新对账**：不存在的名字可能被静默跳过，新能力若未补进名单则可能漏隐藏 |
+| 预设工具守卫 | `plugins/qq-agent-presets/qq-tool-restrict.mjs`（唯一权威实现，`dsh/agent-presets/*/qq-tool-restrict.mjs` 只是 re-export 壳） | 两道闸门：① 注册期 `tools.restrict({deny})` 把本地执行/宿主运行期工具**从模型 schema 里隐藏**（具体名单以当前守卫实现和 `npm run scan:tool-names` 对账为准）；② 执行期 `tools.guard` 精确白名单：仅 `mcp__qq__*` / `mcp__qq-host__*` / `mcp__web-search-safe__*` + `ask_user_question` / `todo_write`；空/未知名字一律拒绝；内置 `tool-web` 的 search/fetch 关闭。**每次升级 DSH 后应重新对账**：不存在的名字可能被静默跳过，新能力若未补进名单则可能漏隐藏 |
 | 预设 fail-closed | `resolvePresetName()` + `ensureSession()` | 群聊/仿真会话拿不到受限预设时**拒绝建会话**，绝不回退到含本地工具的 DSH 默认预设；只有 `closed-agent`（管理员私聊）允许回退 |
 | 发送强制白名单 | 所有 `/api/send/*`、`/api/socialV2/send-*` | 目标必须命中 `allow.groups` / `allow.private`（每次都重新校验，不做缓存） |
-| 动态 ACL | `resolveVoicePathForV2()` / `voicePathInsideLibrary()` | 语音只能取语音库目录内的文件；贴纸只能发收藏库内的表情；图片只能读 SnowLuma home 内的本地文件（realpath 复核防符号链接逃逸） |
+| 动态 ACL | `resolveVoicePathForV2()` / `voicePathInsideLibrary()` | 语音只能取语音库目录内的文件；贴纸只能发收藏库内的表情；入站图片与表情经 Milky resource ID / 临时 URL 获取，并由安全下载器校验；本地表情只从会话隔离的收藏目录读取 |
 | 工具参数 | MCP 注册与执行期会话守卫 | 未知键严格拒绝；支持的别名须显式声明、无冲突并归一化，目标别名同样接受可信会话绑定检查 |
-| **只探测、不部署**（L6 设计不变量） | `mcp-host-server.js` | 该 MCP server **只提供 `snowluma_status`（只读探活 `get_login_info`）**。⚠️ **v0.1.5 起删除了 `start_snowluma` / `stop_snowluma` 与 `snowluma.allowProcessControl`**：SnowLuma EULA §5.4 规定「将其并入第三方安装包或 Docker 镜像、**通过自动化脚本部署**」须事先书面授权，原生组件属**专有组件**。⇒ 本程序不安装、不复制、不打包、不程序化启停 SnowLuma；用户自行安装与启动。详见 [NOTICE](../../NOTICE.md) |
+| 外部网关边界 | `src/milky/bridge-backend.js`、`src/milky/operator-client.js` | 只通过 Lagrange.Milky HTTP / Event WebSocket API 通信；启动、重连和动作执行前校验账号身份，不安装、启动或管理外部网关进程 |
 
 ### 3. 出站内容（模型能说什么、能发什么）
 
 | 机制 | 位置 | 行为 |
 | --- | --- | --- |
 | 敏感信息拦截 | `auditAndSend()` / `SENSITIVE_RE` / `assertOutboundAuditOk()` | 回复含本机路径、UNC、凭据赋值形态 → **整条拦截不发**；语音按文件名审计；错误文本、审批理由、工具名同样过审 |
-| 会话令牌防外发 | `redactKnownTokensOnly()` + `sendMessagesV2()` + `onebotSend()` | 已知 agent token 在发送前脱敏；分条批次先拼接预检，命中则整批不发，防止短片段逐条通过；实际发送前仍逐条复核 |
-| CQ 注入 | `onebotSend()` | 出站文本一律包成 `{type:'text'}` 段并做 `[CQ:` → `[CQ：` 转义，杜绝 CQ 码注入 |
-| @ 限制 | `onebotSend()` | `atUserId` 只接受正整数，禁止 `@all` |
+| 会话令牌防外发 | `redactKnownTokensOnly()` + `sendMessagesV2()` + `sendQQSegments()` | 已知 agent token 在发送前脱敏；分条批次先拼接预检，命中则整批不发，防止短片段逐条通过；实际发送前仍逐条复核 |
+| 原生消息段序列化 | `sendQQSegments()` + `src/milky/message.js` | 文本始终作为 Milky `text` 段发送；协议层不解析文本内的控制标记，未知出站段类型直接拒绝 |
+| @ 限制 | `sendQQSegments()` | `atUserId` 只接受正整数，禁止 `@all` |
 | 发送限流 | `socialV2.send.*` / `voice.*` / `sticker.collect.*` | 每分钟/每小时硬上限，超限拒绝并退避 |
 | 回合错误通知 | `reportTurnFailure()` | 二代错误只保留本地诊断；其他模式只发通用提示并节流，不把上游异常正文直接送到 QQ |
 | 排队期间撤权 | `captureSendGuard()` | AI 文本、语音、表情和拍一拍在异步准备前捕获权限，并在实际发送前重查会话、模式、白名单、暂停与静默状态 |
@@ -122,7 +122,7 @@ DSH 的 Windows 文件沙箱按**能力 SID** 授权：SID 由 `sha256(规范化
 > ⛔ **绝不要用 `/inheritance:e` 去"修好" `state/` 的沙箱写入**：恢复继承会把父目录的
 > 可继承 ACE 一起带回来，其中包含 `NT AUTHORITY\Authenticated Users: Modify` 与
 > `BUILTIN\Users: ReadAndExecute` —— 那正是收紧时要摘掉的两条，等于把控制台令牌、
-> SnowLuma OneBot 令牌与全部 QQ 聊天记录重新开放给本机任何已登录用户。
+> Milky API 令牌与全部 QQ 聊天记录重新开放给本机任何已登录用户。
 
 > ⚠️ 已知的**非预期**收紧（2026-09-29 实测）：`plugins/qq-agent-presets/**` 与
 > `plugins/qq-mode-console/**` 的内容也被切断了继承（`plugins/` 自身没有）。

@@ -15,7 +15,7 @@
   npm run test:audit
   → Audit suite: N/N scripts passed.
 
-涉及活 DSH / SnowLuma 的改动，额外说明你怎么实测的（哪个群、哪一步、看到了什么）。
+涉及活 DSH / Lagrange.Milky 的改动，额外说明实际验证范围；如果没有真实环境，请明确标注未做联调。
 -->
 
 ```

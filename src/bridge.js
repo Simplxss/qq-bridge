@@ -1,9 +1,10 @@
+// Milky final runtime cleanup (P8)
 import { resolveInstalledPreset, synchronizePreset } from './preset-sync.js';
 import { renderPatch } from '../scripts/build-agent-preset-patches.mjs';
 // QQ ↔ DeepSeek Harness 桥接主程序。
 //
 // 链路：
-//   QQ 消息 → SnowLuma (OneBot v11 WS) → 本进程 → DSH Web API session.prompt
+
 //   DSH agent 回复/提问/审批 → events.mux 事件流 → 本进程 → send_msg → QQ
 //
 // 用法：node src/bridge.js （先编辑 ../config.json）
@@ -12,12 +13,13 @@ import os from 'node:os';
 import http from 'node:http';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { execFileSync } from 'node:child_process';
 import yaml from 'js-yaml';
 import { extractPresetPrefix, presetPromptBlockers, presetPromptWarnings, renderPresetPromptYaml } from './preset-prompt.js';
 import { GEN1_ROLE_LINE_RE, parseRoleSections, roleCharStats, roleSectionReport, selectRoleText } from './role-card.js';
 import { fileURLToPath } from 'node:url';
-import { SnowLumaWebSocketClient, text } from '@snowluma/sdk';
+import { text } from './milky/index.js';
+import { MilkyBridgeBackend } from './milky/bridge-backend.js';
+import { LocalStickerMedia, visibleStickers, localStickerVisible, readBoundedFile, base64Uri } from './milky/media.js';
 import { NodeApiClient, unwrap, createTurnCollector, discoverDshLaunchToken } from './dsh-client.js';
 import { discoverDshBaseUrl } from './dsh-endpoint.js';
 import { mdToPlain, splitForQQ, truncateText, truncateTextTail } from './md-to-plain.js';
@@ -27,9 +29,8 @@ import { compactModelMessage, describeAge, sanitizeUntrustedText } from './qq-mo
 import { safeFetchBuffer, looksLikeImageBuffer } from './safe-fetch.js';
 import { normalizeImageForModel } from './media-normalize.js';
 import { AUDIO_EXTS, cleanupTemp, describeAudio, formatBytes, formatDuration, inspectAudio, listAudioFiles, parseTargetKey, processAudioVolume, resolveAudioProcessing, resolveAudioSource, safeJoinLibrary } from './send-voice-lib.js';
-import { discoverSnowLumaConnection, persistSnowLumaEndpoint, persistToken } from './snowluma-conn.js';
 import { hardenDir, manualDirCommand } from './state-acl.mjs';
-import { extractForwardIds, forwardIdFromData, sanitizeForwardId, formatForwardResponse } from './forward.js';
+import { extractForwardIds, sanitizeForwardId, forwardSummary } from './forward.js';
 import { resolvePriceTable } from './model-prices.js';
 import { createTokenLedger } from './token-ledger.js';
 import {
@@ -51,7 +52,7 @@ import {
 import {
   loadStickerStore,
   saveStickerStore,
-  mergeStickerLibrary,
+  normalizeStickerEntry,
   findSticker,
   stickerForScope,
   formatStickerList,
@@ -227,7 +228,7 @@ function loadOrCreateConsoleToken() {
  *
  * **Windows 上 `mode: 0o600` 是空操作**（实测：chmod 之后 ACL 不变），文件继承父目录 ACL ——
  * 本机 state/console-token 实测为 `NT AUTHORITY\Authenticated Users:(M)`，也就是任何能登录
- * 这台机器的用户都能读走控制台令牌、Snowluma accessToken、各会话 agentToken 和全部 QQ 聊天记录。
+ * 这台机器的用户都能读走控制台令牌、Lagrange.Milky accessToken、各会话 agentToken 和全部 QQ 聊天记录。
  * 这里用 icacls 切断 state/ 的继承链，只保留「当前用户 + SYSTEM + Administrators」。
  *
  * ⚠️ 具体实现已抽到 `src/state-acl.mjs`（与 scripts/harden-state-acl.mjs 共用同一份）。
@@ -512,7 +513,7 @@ function isSilentMarker(text) {
 
 // DSH MCP 发送类工具：一旦 AI 在回合里调用过这些工具，说明消息已经由工具发出，
 // 桥接应跳过该回合的自动转发，避免“工具发一条 + 自动转发一条”的重复。
-const SEND_TOOL_RE = /^mcp__snowluma__qq_(send_group_message|send_private_message|reply|send_burst|send_message)$/;
+const SEND_TOOL_RE = /^mcp__qq__qq_(send_group_message|send_private_message|reply|send_burst|send_message)$/;
 function isSendToolName(name) {
   return SEND_TOOL_RE.test(String(name ?? ''));
 }
@@ -532,7 +533,7 @@ const KNOWN_AGENT_TOKENS = new Set();
 // KNOWN_AGENT_TOKENS，而 reconcileSessionPolicies() 在**任何**策略变化（切模式、改白名单、
 // preset 清单变动）时都会退役全部会话 —— 于是每切一次模式，每个会话就在集合里永久多留一个
 // token，且只有 /reset、/api/session/reset、/api/socialV2/reset 会删。集合只增不减，而
-// redactSensitiveText()（每写一行日志）和 redactKnownTokensOnly()/onebotSend()（每条出站消息）
+// redactSensitiveText()（每写一行日志）和 redactKnownTokensOnly()/sendQQSegments()（每条出站消息）
 // 都要先复制整个集合再线性扫，长期运行后这两条热路径会被拖垮。
 //
 // 选择「按会话替换」而不是硬性 LRU 上限：硬上限在会话多的时候会淘汰掉**仍然有效**的 token，
@@ -638,10 +639,6 @@ function redactSensitiveText(text) {
   return raw;
 }
 
-// 防止底层网关把文本中的 [CQ: 当作 CQ 码解析：替换为全角冒号。
-function escapeCqText(text) {
-  return String(text ?? '').replace(/\[CQ:/gi, '[CQ：');
-}
 
 // 兼容模型把单条消息序列化成 JSON 字符串的情况，例如 "\"你好\"" → "你好"。
 function unquoteJsonString(value) {
@@ -720,7 +717,7 @@ function loadConfig() {
       autoDiscoverPort: true,
       ...(file.dsh ?? {})
     },
-    snowluma: { wsUrl: 'ws://127.0.0.1:3001', accessToken: '', ...(file.snowluma ?? {}) },
+    milky: { ...(file.milky ?? {}) },
     // 空 => 每个会话在 state/agents/<key> 下建独立工作目录
     sessionCwd: file.sessionCwd ?? '',
     agentPreset: file.agentPreset ?? 'qq-chat',
@@ -822,7 +819,7 @@ function loadConfig() {
         markRead: true,
         memory: true,
         getImages: true,
-        getForwardMsg: true,
+
         sendPoke: true,
         listStickers: true,
         getStickerImage: true,
@@ -879,7 +876,7 @@ function loadConfig() {
       },
       sticker: {
         enabled: true,             // 表情包体系总开关
-        syncTtlMs: 60000,          // QQ 收藏表情刷新缓存 TTL（毫秒）
+
         maxListCount: 100,         // qq_list_stickers 单次最大返回数
         includeInPrompt: true,     // 是否在 qq_get_prompt / 唤醒提示里附带表情摘要与策略
         promptMaxStickers: 8,      // 提示里最多列出的常用表情数
@@ -947,7 +944,7 @@ function loadConfig() {
     slangQuery: true,
     slangSubmit: true,
     getImages: true,
-    getForwardMsg: true,
+
     sendPoke: true,
     listStickers: true,
     getStickerImage: true,
@@ -976,7 +973,7 @@ function loadConfig() {
     maxPerHour: 10,
     allowAbsolutePath: false,
     // 音量：默认倍数（1 = 原样）+ 智能音量档位 + ffmpeg 位置（空 = 走 PATH）。
-    // SnowLuma 的 record 段没有增益字段，所以音量必须在本地先调好再发。
+
     defaultVolume: 1,
     loudness: 'normal',
     ffmpegPath: '',
@@ -987,7 +984,7 @@ function loadConfig() {
   // socialV2.sticker.collect 也需要深度合并，避免旧配置缺失 collect 子项时丢默认值。
   cfg.socialV2.sticker = {
     enabled: true,
-    syncTtlMs: 60000,
+
     maxListCount: 100,
     includeInPrompt: true,
     promptMaxStickers: 8,
@@ -1068,6 +1065,7 @@ let state = { sessions: {} };
 // saveState() 会把这份空映射原子写回磁盘 —— 一次截断/占用/写满就变成永久丢失。
 // 与表情库、黑话库一样走「只读不写」降级：保留原文件，等人来处理。
 let stateWritable = true;
+let stateLoaded = false;
 function loadState() {
   let raw;
   try {
@@ -1097,6 +1095,7 @@ function loadState() {
   if (!state.sessionPolicies || typeof state.sessionPolicies !== 'object' || Array.isArray(state.sessionPolicies)) state.sessionPolicies = {};
 }
 function saveState() {
+  if (!stateLoaded) return;
   // 统一走原子写：固定 `.tmp` 名 + 无 mode 的手写版本会在外部进程（杀软/备份）
   // 占住 sessions.json.tmp 时抛 EPERM，且写出的文件权限与其它 state 文件不一致。
   if (!stateWritable) return; // 见 loadState：读失败/损坏时绝不回写，避免把丢失变成永久
@@ -1109,92 +1108,14 @@ function saveState() {
 // 否则接管。进程退出/崩溃后锁自动失效（PID 校验）。
 const LOCK_FILE = path.join(STATE_DIR, 'bridge.lock');
 
-/**
- * 控制台端口是否已被占用 —— 用来判断「是不是真的还有一个桥接在跑」。
- *
- * 为什么需要它：锁文件只存了 PID，而 Windows 会回收 PID。`process.kill(pid, 0)` 成功
- * 只能证明「有进程占着这个号」，EPERM 更是连这一点都证明不了（受保护进程）。
- * 但桥接一定绑定控制台端口（绑不上会自己 exit 2），所以端口占用是一个可靠的判据。
- * 同步探测一次，只在启动期的可疑分支里跑，不影响正常运行。
- */
-function consolePortInUse() {
-  try {
-    const cfg = readJsonSafe(path.join(ROOT, 'config.json'), {});
-    const port = Number(cfg?.consolePort) || 3100;
-    if (process.platform === 'win32') {
-      const out = execFileSync('netstat', ['-ano', '-p', 'TCP'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
-      return new RegExp(`[:.]${port}\\s+\\S+\\s+LISTENING`, 'i').test(out);
-    }
-    const out = execFileSync('sh', ['-c', 'ss -ltn 2>/dev/null || netstat -ltn 2>/dev/null || true'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
-    return new RegExp(`[:.]${port}\\s`).test(out);
-  } catch {
-    // 探测不出来时保守认为「有人在跑」，宁可让用户手动删锁，也不要冒双实例的风险。
-    return true;
-  }
-}
-
+// A live/ambiguous PID is never evidence of a stale lock. Explicit recovery only.
 function acquireLock() {
-  fs.mkdirSync(STATE_DIR, { recursive: true });
-  // 原子创建锁文件：把 PID 一次性写入（flag 'wx'），避免“先建空文件再写 PID”的窗口被第二个进程当作过期锁偷走。
-  const tryCreate = () => {
-    try {
-      fs.writeFileSync(LOCK_FILE, String(process.pid), { flag: 'wx', mode: 0o600 });
-      return true;
-    } catch (error) {
-      if (error?.code === 'EEXIST') return false;
-      throw error;
-    }
-  };
-  if (tryCreate()) return;
-  // 锁文件已存在：检查 PID 是否仍存活；内容为空视为过期锁（仅兼容旧版本遗留），删除后重试一次。
-  let stale = false;
-  try {
-    const content = fs.readFileSync(LOCK_FILE, 'utf8').trim();
-    if (!content) {
-      stale = true;
-    } else {
-      const pid = Number(content);
-      if (!Number.isInteger(pid) || pid <= 0) {
-        stale = true;
-      } else {
-        try {
-          process.kill(pid, 0);
-          // 没抛异常只说明「存在某个持有该 PID 的进程」，不能证明那就是桥接
-          // （PID 被回收给别的程序时会误判），所以再加一道端口探测。
-          if (!consolePortInUse()) stale = true;
-        } catch (error) {
-          if (error.code === 'ESRCH') {
-            stale = true;
-          } else if (error.code === 'EPERM') {
-            // EPERM = 该 PID 属于受保护/系统进程（权限不足，无法发信号）。
-            // 这**不能**证明桥接还在跑，但旧逻辑把它当成「已有实例」直接 exit(2)：
-            // 一旦锁文件里的 PID 被系统回收给一个受保护进程，桥接就永久起不来，
-            // 而且提示信息把人引向「已有实例在运行」这个错误方向。
-            // 这里改成按「疑似过期」处理，但要先确认控制台端口没有被占用。
-            if (consolePortInUse()) {
-              console.error(`[bridge] 控制台端口已被占用，判定已有实例在运行（锁文件 PID ${pid} 无权限探测）。`);
-              process.exit(2);
-            }
-            console.error(`[bridge] 锁文件 PID ${pid} 无权限探测（EPERM）且控制台端口空闲，按过期锁处理。`);
-            stale = true;
-          } else {
-            console.error(`[bridge] 已有实例在运行（PID ${pid}，锁文件 ${LOCK_FILE}）。若确认其已死，删除该文件后重试。`);
-            process.exit(2);
-          }
-        }
-      }
-    }
-  } catch (readError) {
-    console.error(`[bridge] 无法读取锁文件 ${LOCK_FILE}：${readError?.message ?? readError}`);
-    process.exit(1);
+  fs.mkdirSync(STATE_DIR,{recursive:true});
+  try { fs.writeFileSync(LOCK_FILE,String(process.pid),{flag:'wx',mode:0o600}); }
+  catch (error) {
+    if(error.code==='EEXIST') throw new Error('Bridge lock exists; stop all bridge instances and run scripts/recover-milky-lock.mjs if stale');
+    throw error;
   }
-  if (stale) {
-    console.error(`[bridge] 检测到过期锁文件（PID 不存在或为空），删除后重试…`);
-    try { fs.unlinkSync(LOCK_FILE); } catch {}
-    if (tryCreate()) return;
-  }
-  console.error(`[bridge] 已有实例在运行（锁文件 ${LOCK_FILE}）。若确认其已死，删除该文件后重试。`);
-  process.exit(2);
 }
 function releaseLock() {
   try {
@@ -1296,7 +1217,7 @@ function withTimeout(promise, ms, label) {
 
 async function segmentsToText(segments, options = {}) {
   const { resolveAtName, resolveReply, includeReply = true } = options ?? {};
-  // 有些 OneBot 实现直接把纯文本消息放在 message 字段里（string）
+
   if (typeof segments === 'string') return segments.trim();
   const out = [];
   for (const seg of segments ?? []) {
@@ -1316,7 +1237,7 @@ async function segmentsToText(segments, options = {}) {
       }
       case 'face': out.push(`[表情${d.id ?? ''}]`); break;
       // 市场表情（mface）在部分网关实现里出现：有 summary 就用它，别让模型只看到 "[mface]"。
-      case 'mface': out.push(`[表情${d.summary ? `:${d.summary}` : ''}]`); break;
+      case 'market_face': case 'mface': out.push('[表情' + (d.summary ? ':' + d.summary : '') + ']'); break;
       case 'image': out.push('[图片]'); break;
       case 'record': out.push('[语音]'); break;
       case 'video': out.push('[视频]'); break;
@@ -1341,17 +1262,13 @@ async function segmentsToText(segments, options = {}) {
         break;
       }
       case 'json': out.push('[卡片消息]'); break;
-      // markdown：SnowLuma 1.14.9 的线上段落是 `{type:'markdown',data:{content}}`。
+
       // 上游 1.14.17+（commit 1934e4e7「include text alongside received markdown」）
-      // 起还会带上 `data.text`。两个形状都读，这样将来升级 SnowLuma 运行时不会退化成
+
       // 字面量 `[markdown]` 被喂给模型。SDK 的 KnownMessageSegment 联合里没有 markdown，
       // 所以段类型是运行时多出来的 —— 这正是 default 分支原来会命中的情况。
       case 'markdown': out.push(String(d.text ?? d.content ?? '[Markdown]')); break;
-      case 'forward': {
-        const fid = forwardIdFromData(d);
-        out.push(fid ? `[转发消息 id=${fid}]` : '[转发消息]');
-        break;
-      }
+      case 'forward': out.push(forwardSummary(d)); break;
       default: out.push(`[${seg?.type ?? '未知'}]`); break;
     }
   }
@@ -1367,13 +1284,12 @@ function sanitizeMediaSummary(value, max = 60) {
   return s ? truncateText(s, max) : '';
 }
 
-// 从 OneBot 消息段中提取图片/表情元数据（不下载字节，仅记录定位信息）。
 // 供一代自动内联、二代按需工具、控制台/日志使用。
 //
-// 字段必须尽量保留：SnowLuma 收到的 QQ 表情包（收藏/市场表情）是 **image 段 +
+
 // emoji_id/emoji_package_id/key/url**（实测：sub_type 可能是 0，靠 emoji_id 区分），
 // 部分网关实现则用 mface 段。以前只留 file/url/subType/summary，emoji 字段被丢掉，
-// 一旦 get_image 取不到（市场表情不在网关缓存里），就再也没有其它可用的兜底地址。
+
 function extractMediaFromSegments(segments) {
   const media = [];
   for (const seg of segments ?? []) {
@@ -1387,16 +1303,16 @@ function extractMediaFromSegments(segments) {
     if (seg.type === 'image') {
       media.push({
         kind: 'image',
-        file: String(d.file ?? ''),
+        file: String(d.file ?? ''), resourceId: String(d.resource_id ?? ''),
         url: String(d.url ?? ''),
-        // 线上段落字段是 snake_case 的 `sub_type`（SnowLuma 运行时源码里就这么发）；
+
         // 而 SDK 的类型描述的是**内部元素**、拼作 `subType`。两个都读，别只认一个
         // —— 只读 camelCase 的话这里会永远是空串，而且不会有任何报错。
-        subType: (d.sub_type ?? d.subType) != null ? String(d.sub_type ?? d.subType) : '',
+        subType: d.sub_type === 'sticker' ? '1' : ((d.sub_type ?? d.subType) != null ? String(d.sub_type ?? d.subType) : ''),
         summary: sanitizeMediaSummary(d.summary),
         ...emojiFields
       });
-    } else if (seg.type === 'mface') {
+    } else if (seg.type === 'mface' || seg.type === 'market_face') {
       // 市场表情（mface）：没有 image 段可用，emoji_id/url 是唯一来源。
       media.push({
         kind: 'sticker',
@@ -1419,7 +1335,7 @@ function extractMediaFromSegments(segments) {
 }
 
 function allowed(kind, id, cfg) {
-  // OneBot 事件里的 id 可能是数字也可能是字符串（int64 序列化差异），统一转字符串比较。
+
   // 配置字段兼容单数（group/private）与复数（groups/privates）两种写法。
   const s = String(id);
   const denyList = cfg.deny[kind] ?? cfg.deny[kind + 's'] ?? [];
@@ -1479,7 +1395,13 @@ async function main() {
   fs.mkdirSync(STATE_DIR, { recursive: true });
   hardenStateDirAcl();
   acquireLock();
+  if (!cfg.milky.baseUrl && !process.env.MILKY_BASE_URL) throw new Error('Configure milky.baseUrl in config.json before startup');
+  const bot = new MilkyBridgeBackend(cfg, { stateDir: STATE_DIR, log });
+  process.prependOnceListener('exit', () => { try { bot.close(); } catch {} });
+  const milkyLogin = await bot.init();
+  const stickerMedia = new LocalStickerMedia(path.join(STATE_DIR, 'milky-stickers'));
   loadState();
+  stateLoaded = true;
 
   // ── 群聊黑话/网络用语学习（slang） ──────────────────────────────────────
   let slangEntries = [];
@@ -1516,8 +1438,8 @@ async function main() {
     stickerStoreWritable = false;
     log(`⚠️ 表情库读取失败，已降级为「只读不写」（不会覆盖原文件）：${error?.message ?? error}`);
   }
-  let stickerSyncedAt = 0; // 上次从 SnowLuma 拉取收藏表情的时间戳（毫秒）
-  let lastForcedAgentStickerSync = 0; // AI 强制刷新表情库的最小间隔保护
+
+
 
   function stickerEnabled() {
     return cfg.socialV2?.sticker?.enabled !== false;
@@ -1528,99 +1450,27 @@ async function main() {
     try { saveStickerStore(STICKER_FILE, stickerEntries); } catch (error) { log('保存表情库失败:', error?.message ?? error); }
   }
 
-  // 从 SnowLuma OneBot 拉取 QQ 账号收藏表情（fetch_custom_face_detail），并合并进本地库。
-  // ── 读接口的 HTTP 兜底：WS 挂了不等于网关挂了 ──────────────────────────────
-  //
-  // 为什么要有：`fetch_custom_face_detail` 原来只走 SnowLuma 的 WS action，于是
-  // 「WS 正在重连」这段时间里表情库同步必然失败。日志实测 33 次同步里 16 次失败（≈48%），
-  // 全是 `SnowLuma WebSocket closed before opening`；表现就是操作者说的
-  // 「有时读群友的表情包会失败」——库里没有新收藏 ⇒ qq_get_sticker_image 直接报「找不到表情」。
-  //
-  // 而**同一个网关的 HTTP 口一直是可用的**（onebotSend 发消息、fetch_ptt_text 转写都直接用它）。
-  // 读接口没有理由单点依赖 WS。这里只在 WS 失败时兜底，不改变正常路径的延迟。
-  async function onebotHttpAction(action, params = {}, { timeoutMs = 15000 } = {}) {
-    const httpUrl = String(cfg.snowluma?.httpUrl || 'http://127.0.0.1:3000').replace(/\/+$/, '');
-    const res = await fetch(`${httpUrl}/${action}`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        ...(cfg.snowluma?.accessToken ? { authorization: `Bearer ${cfg.snowluma.accessToken}` } : {})
-      },
-      body: JSON.stringify(params ?? {}),
-      signal: AbortSignal.timeout(timeoutMs)
-    });
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok || body.status !== 'ok' || body.retcode !== 0) {
-      const hint = res.status === 426 ? '（HTTP 426：snowluma.httpUrl 可能指向了 WebSocket 端口）' : '';
-      throw new Error(`OneBot HTTP ${action} 失败: ${body.wording || body.retcode || res.status}${hint}`);
-    }
-    return body;
-  }
-
-  // force=true 时忽略 TTL 强制刷新；失败时返回 null（调用方决定是否使用缓存）。
-  async function syncStickerLibrary(force = false) {
-    if (cfg.socialV2?.sticker?.enabled === false) return null;
-    const rawTtl = Number(cfg.socialV2?.sticker?.syncTtlMs);
-    const ttl = Number.isFinite(rawTtl) ? Math.max(0, rawTtl) : 60000;
-    const now = Date.now();
-    if (!force && stickerSyncedAt && now - stickerSyncedAt < ttl) {
-      return { entries: stickerEntries, syncedAt: stickerSyncedAt, fromCache: true };
-    }
-    try {
-      const count = Math.min(500, Math.max(1, Number(cfg.socialV2?.sticker?.maxListCount) || 100));
-      let response;
-      let via = 'ws';
-      try {
-        response = await bot.request('fetch_custom_face_detail', { count });
-        if (!response || response.status !== 'ok' || response.retcode !== 0) {
-          throw new Error(`fetch_custom_face_detail 失败: ${response?.wording || response?.retcode || 'unknown'}`);
-        }
-      } catch (wsError) {
-        // WS 失败 ⇒ 立刻用 HTTP 再问一次同一个 action（语义相同，token 可能不同但同一账号）。
-        log(`[sticker] WS 同步不可用（${wsError?.message ?? wsError}），改走 OneBot HTTP 兜底`);
-        response = await onebotHttpAction('fetch_custom_face_detail', { count });
-        via = 'http';
-      }
-      // 只有拿到合法数组才允许合并；data 缺失/异常时不能拿空数组清空本地 QQ 表情库。
-      if (!Array.isArray(response.data)) {
-        throw new Error('fetch_custom_face_detail 返回 data 不是数组，已放弃同步');
-      }
-      const fetched = response.data;
-      stickerEntries = mergeStickerLibrary(stickerEntries, fetched, { complete: fetched.length < count });
-      stickerSyncedAt = Date.now();
-      saveStickerStoreSafe();
-      log(`[sticker] 已同步 QQ 收藏表情 ${fetched.length} 个（本地库 ${stickerEntries.length} 条，via ${via}）`);
-      return { entries: stickerEntries, syncedAt: stickerSyncedAt, fromCache: false, via };
-    } catch (error) {
-      log(`[sticker] 同步收藏表情失败: ${error?.message ?? error}`);
-      return null;
-    }
+  // Bridge-owned local sticker library; no remote synchronization.
+  async function readStickerImage(entry, key) {
+    if (!localStickerVisible(entry, key)) throw new Error('表情不属于当前会话');
+    const buffer = entry.url.startsWith('milky-local:')
+      ? stickerMedia.read(entry.url, key, MAX_MEDIA_BYTES)
+      : (await safeFetchBuffer(entry.url, MAX_MEDIA_BYTES, { allowPorts: MEDIA_FETCH_ALLOW_PORTS })).buffer;
+    const accepted = acceptImageBuffer(buffer, '收藏表情');
+    if (!accepted) throw new Error('表情图片不合法');
+    return accepted;
   }
 
   // 返回给 AI 的表情列表（带本地认知）。
-  async function listStickersForV2(query = '', count = 48, force = false) {
-    const synced = await syncStickerLibrary(force);
-    const entries = synced?.entries ?? stickerEntries;
-    return formatStickerList(entries, query, count);
-  }
-
-  // 取单个表情的图片字节（多模态用）。
-  async function getStickerImageData(stickerId) {
-    const synced = await syncStickerLibrary(false);
-    const entry = findSticker(synced?.entries ?? stickerEntries, stickerId);
-    if (!entry) {
-      // 本地没有时，尝试强制刷新一次再找（收藏可能在会话过程中新增）
-      const forced = await syncStickerLibrary(true);
-      const entry2 = findSticker(forced?.entries ?? stickerEntries, stickerId);
-      if (!entry2) throw new Error(`找不到表情 ${stickerId}，请先用 qq_list_stickers 获取有效 id`);
-      return entry2;
-    }
+  async function getStickerImageData(stickerId, key = null) {
+    const entry = findSticker(visibleStickers(stickerEntries, key), stickerId);
+    if (!entry) throw new Error('找不到当前会话的表情');
     return entry;
   }
 
   // ── 语音发送（把准备好的音频当 QQ 语音条发出） ──────────────────────────────
   //
-  // 链路：本地音频文件 → SnowLuma 的 record 段 → 网关自带 SILK 编码 → QQ 语音条。
+
   // 网关侧事实（v1.14.9 源码确认）：record 段的 file 接受本地路径 / file:// / http(s):// / base64://，
   // 非 SILK 的音频由网关的 native ffmpeg addon 自动转成 NT SILK，所以这里不做预转码。
   //
@@ -1814,11 +1664,11 @@ async function main() {
   }
 
   /**
-   * 底层发送：把音频作为 record 段交给 SnowLuma。
+   * 底层发送：把音频作为 record 段交给 Milky。
    * guard=true（agent 通道）时，发送前必须通过 captureSendGuard —— 会话/模式/白名单任一变
    * 就放弃发送；guard=false（操作者通道）时不套会话闸门（操作者可能不在任何会话里）。
    *
-   * audio 可传音量设置 { volume, normalize, loudness }：SnowLuma 的 record 段没有增益字段，
+   * audio 可传音量设置 { volume, normalize, loudness }：Milky 的 record 段没有增益字段，
    * 所以音量必须在本地用 ffmpeg 调好再发（临时文件发完即删）。
    */
   async function sendVoiceV2(key, filePath, { guard = false, audit = true, audio = null } = {}) {
@@ -1851,7 +1701,6 @@ async function main() {
     const sendPath = processed.path;
 
     const [kind, id] = key.split(':');
-    const recordSegment = { type: 'record', data: { file: sendPath } };
     let resolveSend;
     let rejectSend;
     const sendPromise = new Promise((resolve, reject) => { resolveSend = resolve; rejectSend = reject; });
@@ -1862,26 +1711,12 @@ async function main() {
         if (assertSendAllowed) assertSendAllowed();
         // 语音条比图片大、要过一次 SILK 转码，给 60s 预算（与文本/图片共用**同一会话**的
         // 发送链，所以这条语音发完之前，本会话后面的文本会自然排队，不会插队到语音前面）。
-        const httpUrl = String(cfg.snowluma?.httpUrl || 'http://127.0.0.1:3000').replace(/\/+$/, '');
-        const action = kind === 'private' ? 'send_private_msg' : 'send_group_msg';
-        const params = kind === 'private'
-          ? { user_id: Number(id), message: [recordSegment] }
-          : { group_id: Number(id), message: [recordSegment] };
-        const res = await fetch(`${httpUrl}/${action}`, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            ...(cfg.snowluma?.accessToken ? { authorization: `Bearer ${cfg.snowluma.accessToken}` } : {})
-          },
-          body: JSON.stringify(params),
-          signal: AbortSignal.timeout(60000)
+        // Send bytes, not a host path: works across containers/hosts and never lets Milky fetch arbitrary files.
+        const uri = base64Uri(readBoundedFile(sendPath, vc.maxBytes));
+        const data = await bot.send(kind, id, [{type:'record', data:{uri}}], {
+          timeoutMs:60000, authorizeMediaUri:(u,t)=>u===uri && t==='record', beforeSend:assertSendAllowed
         });
-        const body = await res.json().catch(() => ({}));
-        if (!res.ok || body.status !== 'ok' || body.retcode !== 0) {
-          const hint = res.status === 426 ? '（HTTP 426：snowluma.httpUrl 可能指向了 WebSocket 端口）' : '';
-          throw new Error(`OneBot ${action} 失败: ${body.wording || body.retcode || res.status}${hint}`);
-        }
-        resolveSend(body.data);
+        resolveSend(data);
       } catch (error) {
         rejectSend(error);
       }
@@ -1941,26 +1776,16 @@ async function main() {
    * 想让 AI 确认「语音真的发出去了」，唯一可靠的证据是 get_msg 回读到的 record 段。
    * 返回 { confirmed, file, duration } 或 null（读不回来不影响"已发送"这个事实）。
    */
-  async function verifyVoiceMessageSent(messageId) {
+  async function verifyVoiceMessageSent(key, messageId) {
     if (!messageId) return null;
     try {
-      const httpUrl = String(cfg.snowluma?.httpUrl || 'http://127.0.0.1:3000').replace(/\/+$/, '');
-      const res = await fetch(`${httpUrl}/get_msg`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          ...(cfg.snowluma?.accessToken ? { authorization: `Bearer ${cfg.snowluma.accessToken}` } : {})
-        },
-        body: JSON.stringify({ message_id: Number(messageId) }),
-        signal: AbortSignal.timeout(30000)
-      });
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok || body.status !== 'ok' || body.retcode !== 0) return null;
-      const segments = Array.isArray(body.data?.message) ? body.data.message : [];
+      const [kind,id]=key.split(':');
+      const message=await bot.getMessage(messageId,kind,id);
+      const segments=Array.isArray(message?.message)?message.message:[];
       const record = segments.find((s) => s?.type === 'record');
       if (!record) return null;
       // 注意：只回报「确认成功 + 时长」，**不回传 file/url**。
-      // 私聊消息里 get_msg 会把源文件路径塞进 url（如 D:\...\audio\xxx.mp3），
+
       // 回给 AI 就等于把本机路径写进模型上下文（也会被敏感信息审计拦）。
       return {
         confirmed: true,
@@ -1990,36 +1815,19 @@ async function main() {
     appendActivity(`${key} [voice] 发送语音 ${path.basename(resolved.path)} (${sent.detail})`);
     let readbackText = null;
     const wantReadback = readback === true;
-    if (wantReadback && sent.messageId) {
-      try {
-        const httpUrl = String(cfg.snowluma?.httpUrl || 'http://127.0.0.1:3000').replace(/\/+$/, '');
-        const res = await fetch(`${httpUrl}/fetch_ptt_text`, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            ...(cfg.snowluma?.accessToken ? { authorization: `Bearer ${cfg.snowluma.accessToken}` } : {})
-          },
-          body: JSON.stringify({ message_id: String(sent.messageId) }),
-          signal: AbortSignal.timeout(30000)
-        });
-        const body = await res.json().catch(() => ({}));
-        if (res.ok && body.status === 'ok' && body.retcode === 0) readbackText = body.data?.text ?? '';
-      } catch (error) {
-        log(`[voice] 语音转写回读失败（不影响已发送）：${error?.message ?? error}`);
-      }
-    }
+    if (wantReadback) log('[voice] Lagrange.Milky 不支持 QQ 原生语音转写');
     // 默认做「回读到 record 段」的落地校验；转写按需（自己发的语音通常没有转写）。
     const wantVerify = verify === true || (verify !== false && vc.autoReadback);
-    const verification = wantVerify ? await verifyVoiceMessageSent(sent.messageId) : null;
-    return { ...sent, key, file: resolved.path, via: resolved.via, verification, readback: readbackText };
+    const verification = wantVerify ? await verifyVoiceMessageSent(key, sent.messageId) : null;
+    return { ...sent, key, file: resolved.path, via: resolved.via, verification, readback: readbackText, ...(wantReadback ? {readbackUnsupported:true} : {}) };
   }
 
   // 发送一个收藏表情（按 emoji_id/url/md5 解析，发图片段）。
   async function sendStickerV2(key, stickerRef, options = {}) {
     const assertSendAllowed = captureSendGuard(key, { ai: true, explicitAllow: true });
     // 发送前强制同步一次，确保“刚新增的表情能立即用、刚删除的表情不会继续发”。
-    const synced = await syncStickerLibrary(true);
-    const entry = findSticker(synced?.entries ?? stickerEntries, stickerRef);
+
+    const entry = findSticker(visibleStickers(stickerEntries, canonicalV2Key(key)??''), stickerRef);
     if (!entry) throw new Error(`找不到表情 ${stickerRef}，请先用 qq_list_stickers 获取有效 id`);
     const url = entry.url;
     if (!url) throw new Error(`表情 ${entry.id} 没有可发送的图片地址`);
@@ -2031,7 +1839,7 @@ async function main() {
     // 想说的话请用 qq_send_message / qq_reply 作为单独气泡发送。
     if (replyToMessageId !== undefined && replyToMessageId !== null && String(replyToMessageId).trim() !== '') {
       const rid = String(replyToMessageId).trim();
-      if (!/^-?[1-9]\d*$/.test(rid)) throw new Error('replyToMessageId 必须是非零整数（消息 id 可能为负数）');
+      if (!/^[1-9]\d*$/.test(rid)) throw new Error('replyToMessageId 必须是正整数（桥接本地消息 ID 或当前会话 seq）');
       segments.push({ type: 'reply', data: { id: rid } });
     }
     if (atUserId !== undefined && atUserId !== null && String(atUserId).trim() !== '') {
@@ -2040,16 +1848,9 @@ async function main() {
       segments.push({ type: 'at', data: { qq: at } });
     }
     // 在桥接内完成带 DNS 固定、逐跳校验和大小限制的下载；不能把 URL 交给网关重新抓取。
-    let image;
-    try {
-      image = await safeFetchBuffer(url, MAX_MEDIA_BYTES, { allowPorts: MEDIA_FETCH_ALLOW_PORTS });
-    } catch (error) {
-      throw new Error(`表情 ${entry.id} 的图片下载失败（QQ CDN 网络异常或地址已失效）：${error?.message ?? error}`);
-    }
-    segments.push({ type: 'image', data: { file: 'base64://' + image.buffer.toString('base64') } });
-    const action = kind === 'private' ? 'send_private_msg' : 'send_group_msg';
-    const params = kind === 'private' ? { user_id: Number(id), message: segments } : { group_id: Number(id), message: segments };
-    const httpUrl = String(cfg.snowluma?.httpUrl || 'http://127.0.0.1:3000').replace(/\/+$/, '');
+    const image = await readStickerImage(entry, canonicalV2Key(key)??'');
+    const uri = base64Uri(image.buffer);
+    segments.push({type:'image',data:{uri,sub_type:'sticker'}});
     // 与文本发送共用**同一会话**的发送链，保证“先文字后表情”的真人顺序不被并发工具调用打乱。
     let sendResolve;
     let sendReject;
@@ -2063,21 +1864,8 @@ async function main() {
         // 真人发表情前通常会有短暂停顿，避免“文字刚发完表情立刻跟上”的机械感。
         await sleep(randInt(800, 2000));
         assertSendAllowed();
-        const res = await fetch(`${httpUrl}/${action}`, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            ...(cfg.snowluma?.accessToken ? { authorization: `Bearer ${cfg.snowluma.accessToken}` } : {})
-          },
-          body: JSON.stringify(params),
-          signal: AbortSignal.timeout(15000)
-        });
-        const body = await res.json().catch(() => ({}));
-        if (!res.ok || body.status !== 'ok' || body.retcode !== 0) {
-          const hint = res.status === 426 ? '（HTTP 426：snowluma.httpUrl 可能指向了 WebSocket 端口，请检查 config.json 的 snowluma.httpUrl 是否为 OneBot HTTP API 地址）' : '';
-          throw new Error(`OneBot ${action} 失败: ${body.wording || body.retcode || res.status}${hint}`);
-        }
-        sendResolve(body.data);
+        const data = await bot.send(kind,id,segments,{authorizeMediaUri:(u,t)=>u===uri&&t==='image',beforeSend:assertSendAllowed});
+        sendResolve(data);
       } catch (error) {
         sendReject(error);
       }
@@ -2093,6 +1881,9 @@ async function main() {
 
   // 更新本地 AI 认知（含义/标签/用法）。
   function applyStickerNoteV2(stickerId, note, tags, usage, currentKey = '') {
+    if (currentKey && !canonicalV2Key(currentKey)) return null;
+    const scopedEntry=findSticker(visibleStickers(stickerEntries,currentKey?canonicalV2Key(currentKey):null),stickerId);
+    if (!stickerStoreWritable || !scopedEntry) return null;
     const patch = {};
     if (note !== undefined && note !== null) patch.note = String(note);
     if (tags !== undefined && tags !== null) patch.tags = Array.isArray(tags) ? tags.map(String) : String(tags).split(/[,，\s]+/);
@@ -2104,79 +1895,46 @@ async function main() {
       // key 不合法时保持原归属；退回 'global' 等于把私有备注广播给所有会话（fail-open）。
       if (scope) patch.noteScope = scope;
     }
-    const updated = applyStickerNote(stickerEntries, stickerId, patch);
+    const updated = applyStickerNote(stickerEntries, scopedEntry.id, patch);
     if (!updated.entry) return null;
     stickerEntries = updated.entries;
     saveStickerStoreSafe();
     return updated.entry;
   }
 
-  // 修改 QQ 账号里的收藏表情备注（modify_custom_face），并同步本地 desc。
-  async function setStickerRemarkV2(stickerId, remark) {
-    const synced = await syncStickerLibrary(false);
-    const entry = findSticker(synced?.entries ?? stickerEntries, stickerId);
-    if (!entry) throw new Error(`找不到表情 ${stickerId}，请先用 qq_list_stickers 获取有效 id`);
-    const cleanRemark = String(remark ?? '').trim().slice(0, 50);
-    const response = await bot.request('modify_custom_face', { emoji_id: entry.id, desc: cleanRemark });
-    if (!response || response.status !== 'ok' || response.retcode !== 0) {
-      throw new Error(`modify_custom_face 失败: ${response?.wording || response?.retcode || 'unknown'}`);
-    }
-    const updated = applyStickerNote(stickerEntries, entry.id, {});
-    // 直接改 desc（保留本地认知）
-    const idx = (updated.entries || []).findIndex((e) => e.id === entry.id);
-    if (idx >= 0) {
-      updated.entries[idx] = { ...updated.entries[idx], desc: cleanRemark, updatedAt: new Date().toISOString() };
-    }
-    stickerEntries = updated.entries;
-    saveStickerStoreSafe();
-    return stickerEntries.find((e) => e.id === entry.id) || null;
+  async function setStickerRemarkV2(stickerId, remark, key = null) {
+    if (!stickerStoreWritable || (key!==null&&!canonicalV2Key(key))) throw new Error('表情库只读或会话无效');
+    const entry = findSticker(visibleStickers(stickerEntries, key), stickerId);
+    if (!entry) throw new Error('找不到当前会话的表情');
+    // Agent remarks are scoped notes, never shared as global desc.
+    const updated = key ? applyStickerNoteV2(entry.id, remark, undefined, undefined, key) : null;
+    if (key) return updated;
+    const next = stickerEntries.map(e => e.id === entry.id ? {...e, desc: String(remark??'').replace(/[\s\x00-\x1f\x7f]+/g,' ').trim().slice(0,50), updatedAt:new Date().toISOString()} : e);
+    saveStickerStore(STICKER_FILE,next); stickerEntries=next;
+    return next.find(e=>e.id===entry.id);
   }
 
-  // 收藏聊天里的一张表情（add_custom_face），并按 AI 看到的含义写简短备注（modify_custom_face）。
+  // Collect locally, never upload to QQ native favorites. Binary and metadata are conversation-scoped.
   async function collectStickerV2(key, messageRef, remark) {
-    const assertSendAllowed = captureSendGuard(key, { ai: true });
-    const st = getSocialV2State(key);
-    const found = (st.recentMessages || []).find((m) => m && (String(m.seq) === String(messageRef) || (m.messageId && String(m.messageId) === String(messageRef))));
-    if (!found) throw new Error('找不到这条消息，请确认 messageId/seq 有效且属于当前会话');
-    if (found.isSelf) throw new Error('不能收藏自己发的表情，只能收藏群友发的');
-    const mediaList = Array.isArray(found.media) ? found.media : [];
-    if (!mediaList.length) throw new Error('这条消息没有可收藏的图片/表情');
-    const media = mediaList[0];
-    let file = '';
-    if (media?.kind === 'image') {
-      // 优先取图片字节转 base64，避免 SnowLuma 直接下载聊天图片 URL 失败（带签名/防盗链）。
-      // 严禁把消息里的原始 media.url / media.file 直接交给 OneBot 去下载：那会绕过 SSRF/本地文件防护。
-      const img = await fetchOneBotImage(media);
-      if (img?.buffer) {
-        file = 'base64://' + img.buffer.toString('base64');
-      } else {
-        throw new Error('无法安全获取该图片字节，已拒绝收藏');
-      }
-    } else if (media?.kind === 'face') {
-      const face = await fetchFaceMedia(media);
-      if (face?.buffer) file = 'base64://' + face.buffer.toString('base64');
-    }
-    if (!file) throw new Error('无法获取该表情的图片源');
+    const scope = canonicalV2Key(key);
+    if (!scope || !stickerStoreWritable) throw new Error('表情库不可写或会话无效');
+    const assertSendAllowed = captureSendGuard(scope, { ai:true });
+    const st = getSocialV2State(scope);
+    const found = (st.recentMessages || []).find(m=>m && (String(m.seq)===String(messageRef) || (m.messageId && String(m.messageId)===String(messageRef))));
+    if (!found || found.isSelf || found.recalled) throw new Error('找不到可收藏的当前会话消息');
+    const media = (found.media || [])[0];
+    if (!media || !['image','sticker'].includes(media.kind)) throw new Error('该消息没有可收藏的图片');
+    const img=await fetchMilkyImage(media);
+    if (!img?.buffer) throw new Error('无法安全获取该图片');
     assertSendAllowed();
-    const addRes = await bot.request('add_custom_face', { file });
-    if (!addRes || addRes.status !== 'ok' || addRes.retcode !== 0) {
-      throw new Error(`add_custom_face 失败: ${addRes?.wording || addRes?.retcode || 'unknown'}`);
-    }
-    const emojiId = String(addRes.data?.emoji_id || '');
-    if (!emojiId) throw new Error('add_custom_face 未返回 emoji_id');
-    const maxRemarkChars = Math.max(1, Number(cfg.socialV2?.sticker?.collect?.maxRemarkChars) || 20);
-    const cleanRemark = String(remark ?? '').trim().slice(0, maxRemarkChars);
-    if (cleanRemark) {
-      assertSendAllowed();
-      const modRes = await bot.request('modify_custom_face', { emoji_id: emojiId, desc: cleanRemark });
-      if (!modRes || modRes.status !== 'ok' || modRes.retcode !== 0) {
-        log(`[sticker] 收藏成功但备注失败 ${emojiId}: ${modRes?.wording || modRes?.retcode || 'unknown'}`);
-      }
-    }
-    // 强制刷新本地库，让刚收藏的表情立即可用。
-    const synced = await syncStickerLibrary(true);
-    const entry = findSticker(synced?.entries ?? stickerEntries, emojiId);
-    return { emojiId, entry: stickerForScope(entry, key), remark: cleanRemark };
+    const ref=stickerMedia.put(img.buffer,scope,MAX_MEDIA_BYTES);
+    const old=stickerEntries.find(e=>e.id===ref.id);
+    const maxRemarkChars=Math.max(1,Number(cfg.socialV2?.sticker?.collect?.maxRemarkChars)||20);
+    const cleanRemark=String(remark??'').replace(/[\s\x00-\x1f\x7f]+/g,' ').trim().slice(0,maxRemarkChars);
+    let next=old?stickerEntries:[...stickerEntries,normalizeStickerEntry({...ref,source:'ai',noteScope:scope})];
+    next=next.map(e=>e.id===ref.id?{...e,source:'ai',noteScope:scope,localNote:cleanRemark||e.localNote}:e);
+    saveStickerStore(STICKER_FILE,next); stickerEntries=next;
+    return {emojiId:ref.id,entry:stickerForScope(next.find(e=>e.id===ref.id),scope),remark:cleanRemark,source:'local'};
   }
 
   function saveSlangStore() {
@@ -2989,7 +2747,7 @@ async function main() {
   // DSH 重启期间收到的 QQ 消息先入队（不丢），DSH 恢复后按序补投。
   let dshReady = false;
   let dshCheckStarted = false;
-  let snowlumaWatchStarted = false; // SnowLuma 上游健康探测只启动一次（见 startSnowlumaWatch）
+  let milkyWatchStarted = false; // Milky 上游健康探测只启动一次（见 startMilkyWatch）
   let currentMode = 'chat'; // chat | closed-agent | reserved（仿真模式，由 DSH settings / state/mode.json 驱动）
   let lastMode = currentMode;
   // refreshMode() 是否已经给出过**真实**模式。启动早期 currentMode 只是初始值 'chat'，
@@ -3426,166 +3184,13 @@ async function main() {
     setInterval(checkDsh, 5000);
   }
 
-  // ── SnowLuma 上游健康：**连上了 ≠ 收得到** ──────────────────────────────────
-  //
-  // 为什么必须有这一段（这是一个真实存在的、被误诊过的失败形态）：
-  // SnowLuma 用原生组件（`native/snowluma-win32-x64.{dll,node}`）挂进 QQ 客户端进程
-  // 才能拿到消息，它自己的日志里管这层叫 `[Hook]`。这层会退化：
-  //     WARN [Hook] receive path stale: ... silentFor=136193ms; reporting good=false
-  // 而 **SnowLuma 进程与它的 OneBot WebSocket 都还活着**。于是桥接这边一切正常：
-  // WebSocket 是通的、`bot.on('open')` 打过「SnowLuma 已连接」，控制台没有任何异常，
-  // 但群里一条消息都不来 —— 运维看到的现象是「接了但没反应」，而**没有任何证据指向
-  // SnowLuma 的 hook**，于是被报成「qq-bridge 注入失败」。
-  //
-  // 桥接本身**不可能**造成这种失败：它没有任何原生/注入面（依赖全纯 JS，源码里
-  // 没有 .dll/.node/FFI/进程注入），也不启动、不控制 SnowLuma 与 QQ。它能做、也应该做的
-  // 是**把这个失败变得可诊断**。
-  //
-  // 信号从哪来（**两处都实测核对过 SnowLuma 1.14.9 的运行时源码，别凭直觉改**）：
-  //
-  //   ① **心跳载荷里的 `status.good`** —— 权威信号，且是免费的。
-  //      SnowLuma 每 30s 由**自己的定时器无条件**发一个 heartbeat
-  //      （`index.mjs` 的 `HEARTBEAT_INTERVAL = 3e4` / `startHeartbeat()`），
-  //      载荷里带 `status: { online, good: online && bridge.receiveHealthy }`。
-  //      `receiveHealthy` 是它**对「QQ → hook → 我」这条接收链路**的自评，
-  //      静默约 105s 就翻 false。所以：读心跳里的 good 就等于拿到了 hook 的健康度。
-  //      ⚠️ 注意它**不经过** QQ 事件流水线 —— 心跳是本地生成的，所以"没有事件包"
-  //      **不能**用来判断 hook 死活（见下方 ② 的措辞）。
-  //
-  //   ② `get_status` 的 `good`/`online` —— 与 ① 同源，用于①长期收不到时的兜底轮询。
-  //      ⚠️ **不要用 `get_login_info` 取 good**：它只返回 `{ user_id, nickname }`。
-  //      取错字段不会报错（SDK 只校验 status/retcode 信封，不校验 data 载荷），
-  //      good 会永远停在 null —— 本文件第一版就是这么写的，等于权威信号整条是死代码。
-  //      `src/mcp-snowluma-safe.js` 的 snowluma_status 工具是对的取法（get_login_info
-  //      拿昵称 + get_status 拿 online/good），可对照。
-  //
-  //   ③ `bot_status`（账号会话上下线）—— SnowLuma 1.14.17 起才有，老运行时永不触发，
-  //      所以只是加分项，不能作为唯一依据。
-  //
-  //   ④ 「距最近一个事件包的时长」—— 只能证明**SnowLuma 进程与 WS 链路还活着**，
-  //      **不能**证明 hook 收得到 QQ 数据（心跳会一直来）。所以它只作为兜底提示，
-  //      阈值取很宽，措辞必须留余地。
-  const SNOWLUMA_STATUS_POLL_MS = 60_000;
-  const SNOWLUMA_SILENCE_WARN_MS = Math.max(60_000, Number(cfg.snowluma?.silenceWarnMs) || 10 * 60_000);
-  const snowlumaHealth = {
-    lastPacketAt: 0,      // 最近一个来自 SnowLuma 的事件包（含 meta/心跳）
-    lastPacketKind: '',
-    accountOnline: null,  // bot_status 的 online/offline（需要较新的 SnowLuma 运行时）
-    good: null,           // 接收链路健康度：来自心跳 status.good / get_status.good
-    goodSource: '',       // 'heartbeat' | 'get_status' —— 便于诊断"这条判断从哪来"
-    goodError: '',
-    goodCheckedAt: 0,
-    degraded: false,      // 当前是否处于"已告警"状态（边沿触发，避免刷屏）
-    reason: '',
-  };
-
-  /** 记录一次"上游还活着"的证据。任何来自 SnowLuma 的事件包都算（含心跳）。 */
-  function noteUpstreamPacket(kind) {
-    snowlumaHealth.lastPacketAt = Date.now();
-    snowlumaHealth.lastPacketKind = String(kind ?? '');
-  }
-
-  /** 记下一次接收链路健康度。@param good - boolean；非布尔值忽略。 */
-  function noteReceiveHealth(good, source) {
-    if (typeof good !== 'boolean') return;
-    snowlumaHealth.good = good;
-    snowlumaHealth.goodSource = source;
-    snowlumaHealth.goodError = '';
-    snowlumaHealth.goodCheckedAt = Date.now();
-  }
-
-  /** 供 /api/status 与控制台使用的只读快照。 */
-  function snowlumaHealthSnapshot() {
-    const now = Date.now();
-    const agoMs = snowlumaHealth.lastPacketAt ? now - snowlumaHealth.lastPacketAt : null;
-    const silent = snowlumaHealth.lastPacketAt > 0 && agoMs > SNOWLUMA_SILENCE_WARN_MS;
-    // 只有 SnowLuma **明确自报** good=false 才算"确认坏了"（接收链路）。
-    // 「静默」只能说明连它的进程/WS 都没动静了 —— 那是**另一个**故障面，措辞必须分开。
-    const confirmed = snowlumaHealth.good === false;
-    let hint = null;
-    if (confirmed) {
-      hint = 'SnowLuma 自报接收链路异常（good=false）：它的 [Hook] 收不到 QQ 客户端的数据，'
-        + '消息进不来。这不是桥接的问题。请查看 SnowLuma 的 logs/snowluma-*.log 里的 [Hook] 行'
-        + '（receive path stale / process enumeration timed out），并考虑升级 SnowLuma。';
-    } else if (silent) {
-      hint = `已连接但 ${Math.round(agoMs / 60000)} 分钟没有收到任何事件包（连 30 秒一次的心跳都没有）。`
-        + '这说明 SnowLuma 的 OneBot 服务/进程本身可能已经卡住或不在了，而不只是收不到 QQ 数据；'
-        + '请直接查看 SnowLuma 的 logs/snowluma-*.log。';
-    }
-    return {
-      // 只读 snowlumaHealth.connected（由 bot 的 open/close 维护），**不要**在这里引用
-      // `bot`：它在本闭包里声明得晚得多（`const`，TDZ），一旦有人把本函数提前调用就会
-      // 抛 "Cannot access 'bot' before initialization"。
-      connected: snowlumaHealth.connected,
-      accountOnline: snowlumaHealth.accountOnline,
-      good: snowlumaHealth.good,
-      goodSource: snowlumaHealth.goodSource || null,
-      goodError: snowlumaHealth.goodError || null,
-      lastPacketAgoMs: agoMs,
-      lastPacketKind: snowlumaHealth.lastPacketKind || null,
-      silent,
-      degraded: confirmed || silent,
-      hint,
-    };
-  }
-
-  /** 边沿触发地告警/恢复，避免每轮探测都刷一行日志。 */
-  function reportSnowlumaHealth() {
-    const snap = snowlumaHealthSnapshot();
-    if (snap.degraded && !snowlumaHealth.degraded) {
-      snowlumaHealth.degraded = true;
-      snowlumaHealth.reason = snap.hint ?? '';
-      log(`⚠️ SnowLuma 上游不健康：${snap.hint}`);
-      log('   这不是桥接的问题：桥接没有任何原生/注入面，也不控制 SnowLuma 或 QQ。');
-      log('   排查：SnowLuma 的 logs/snowluma-*.log 里搜 [Hook]（看是否有 "receive path stale" 或 "process enumeration timed out"）。');
-    } else if (!snap.degraded && snowlumaHealth.degraded) {
-      snowlumaHealth.degraded = false;
-      snowlumaHealth.reason = '';
-      log('✅ SnowLuma 上游已恢复正常（good≠false 且事件包在流动）');
-    }
-  }
-
-  /**
-   * 问一次 SnowLuma 的 `get_status`：账号在不在线、它自评的接收链路是否健康。
-   *
-   * ⚠️ 必须用 `get_status` —— `get_login_info` 只返回 `{ user_id, nickname }`，
-   *    从它身上取 good 会永远拿到 undefined（而且不会报错，见上方长注释）。
-   *    这里只是**兜底轮询**：主路径是每 30 秒一次的心跳（免费，见 onEvent）。
-   */
-  async function pollSnowlumaStatus() {
-    const httpUrl = String(cfg.snowluma?.httpUrl || 'http://127.0.0.1:3000').replace(/\/+$/, '');
-    try {
-      const res = await fetch(`${httpUrl}/get_status`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          ...(cfg.snowluma?.accessToken ? { authorization: `Bearer ${cfg.snowluma.accessToken}` } : {}),
-        },
-        body: '{}',
-        signal: AbortSignal.timeout(8000),
-      });
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok || body.status !== 'ok') {
-        snowlumaHealth.goodError = `HTTP ${res.status}${body?.wording ? ` ${body.wording}` : ''}`;
-      } else {
-        noteReceiveHealth(body.data?.good, 'get_status');
-        if (typeof body.data?.online === 'boolean') snowlumaHealth.accountOnline = body.data.online;
-      }
-    } catch (error) {
-      snowlumaHealth.goodError = error?.message ?? String(error);
-    }
-    snowlumaHealth.goodCheckedAt = Date.now();
-    reportSnowlumaHealth();
-  }
-
-  function startSnowlumaWatch() {
-    if (snowlumaWatchStarted) return;
-    snowlumaWatchStarted = true;
-    // 首次延后一点，避免与启动时的连接/自愈抢时序
-    setTimeout(() => { void pollSnowlumaStatus(); }, 5000);
-    setInterval(() => { void pollSnowlumaStatus(); }, SNOWLUMA_STATUS_POLL_MS);
-    // 边沿告警的兜底心跳：主信号（心跳 status.good）到达时会立刻评估，这里只防"心跳也没了"
-    setInterval(reportSnowlumaHealth, 30_000);
+  // Milky status: transport and identity only.
+  function milkyHealthSnapshot() { return bot.snapshot(); }
+  function startMilkyWatch() {
+    if (milkyWatchStarted) return;
+    milkyWatchStarted = true;
+    const timer=setInterval(()=>{ void bot.poll(); },60000);
+    timer.unref?.();
   }
 
   // ── 本地控制台（独立 Web 面板，不依赖 DSH WebUI） ───────────────────────────
@@ -3798,7 +3403,7 @@ async function main() {
       // 两者都持有，所以「这次请求到底是智能体发的还是管理端发的」必须由请求自己声明。
       // 各端点用 `if (x-agent-token && !agentTokenOk(...))` 做会话绑定校验，但那个写法在
       // **头缺失时整条跳过** —— 而头缺失恰恰是模型没传 token 时的自然结果
-      // （旧版 mcp-snowluma-safe.js 用 `...(token ? {...} : {})` 直接省略了这个头）。
+      // （旧版 mcp-qq-safe.js 用 `...(token ? {...} : {})` 直接省略了这个头）。
       // 于是「漏传令牌」不是被拒绝，而是**升级成控制台全权**：典型的 confused deputy。
       //
       // 现在 MCP 端一律带上 x-agent-call: 1；带了令牌就必须命中某个活跃会话，
@@ -3961,7 +3566,8 @@ async function main() {
             socialV2Paused: socialV2.paused,
             // 上游健康只给操作者看：它包含网关诊断信息（good/hint），
             // 属于管理侧观测，不该进 QQ 会话里那个受限的智能体视图。
-            snowluma: snowlumaHealthSnapshot(),
+            milky: milkyHealthSnapshot(),
+
             activity: readActivityTail(100)
           });
           return;
@@ -4743,12 +4349,12 @@ async function main() {
           if (!allowed(kind, id, cfg)) { sendJson({ ok: false, error: `目标不在白名单内（${kind} ${id}），请先加入白名单` }, 403); return; }
           if (!modeAllowed(`${kind}:${id}`, kind, id, cfg, currentMode)) { sendJson({ ok: false, error: `当前模式（${currentMode}）不允许向 ${kind}:${id} 发送测试消息` }, 403); return; }
           try {
-            const safeMessage = escapeCqText(redactKnownTokensOnly(message));
-            const result = kind === 'private'
-              ? await bot.sendPrivateMessage(id, text(safeMessage))
-              : await bot.sendGroupMessage(id, text(safeMessage));
+            const safeMessage = redactKnownTokensOnly(message);
+            const result = await bot.send(kind,id,text(safeMessage),{beforeSend:()=>{
+              if(!allowed(kind,id,cfg)||!modeAllowed(kind+':'+id,kind,id,cfg,currentMode)) throw new Error('发送权限已改变');
+            }});
             log(`控制台：测试发送 ${kind}:${id} 成功`);
-            sendJson({ ok: true, kind, id, message_id: result?.message_id ?? result });
+            sendJson({ok:true,kind,id,message_id:result?.message_id??null});
           } catch (error) {
             sendJson({ ok: false, error: `发送失败: ${error?.message ?? error}` }, 500);
           }
@@ -4959,7 +4565,7 @@ async function main() {
             merged.autoReplyCheckMs = Number.isFinite(n) ? Math.max(1000, Math.round(n)) : (current.autoReplyCheckMs ?? 30000);
           }
           // tools：只接受布尔开关
-          const toolFlags = ['getPrompt', 'getUnread', 'getRecent', 'socialState', 'sendGroup', 'sendPrivate', 'reply', 'sendBurst', 'sendMessage', 'waitMessages', 'feedback', 'getMyRecent', 'getMessageDetail', 'getActiveMembers', 'setWakeConfig', 'markRead', 'memory', 'slangQuery', 'slangSubmit', 'getImages', 'getForwardMsg', 'sendPoke', 'listStickers', 'getStickerImage', 'sendSticker', 'setStickerRemark', 'stickerNote', 'collectSticker', 'getSelfImage', 'sendVoice'];
+          const toolFlags = ['getPrompt', 'getUnread', 'getRecent', 'socialState', 'sendGroup', 'sendPrivate', 'reply', 'sendBurst', 'sendMessage', 'waitMessages', 'feedback', 'getMyRecent', 'getMessageDetail', 'getActiveMembers', 'setWakeConfig', 'markRead', 'memory', 'slangQuery', 'slangSubmit', 'getImages', 'sendPoke', 'listStickers', 'getStickerImage', 'sendSticker', 'setStickerRemark', 'stickerNote', 'collectSticker', 'getSelfImage', 'sendVoice'];
           if (body.tools && typeof body.tools === 'object') {
             merged.tools = { ...(current.tools ?? {}), ...body.tools };
             for (const k of toolFlags) {
@@ -5030,7 +4636,7 @@ async function main() {
           if (body.sticker && typeof body.sticker === 'object') {
             merged.sticker = { ...(current.sticker ?? {}), ...body.sticker };
             if (merged.sticker.enabled !== undefined) merged.sticker.enabled = merged.sticker.enabled === true;
-            for (const k of ['syncTtlMs', 'maxListCount', 'promptMaxStickers']) {
+            for (const k of ['maxListCount', 'promptMaxStickers']) {
               if (merged.sticker[k] !== undefined) {
                 const n = Number(merged.sticker[k]);
                 merged.sticker[k] = Number.isFinite(n) ? Math.max(0, Math.round(n)) : current.sticker?.[k] ?? 0;
@@ -5147,7 +4753,7 @@ async function main() {
             delete state.sessionPolicies[key];
             forgetAgentToken(key);
             socialV2.conversations.delete(key);
-            seenForwardIds.delete(key);
+
           }
           saveState();
           pendingWakeKeys.clear();
@@ -5187,10 +4793,6 @@ async function main() {
           if (req.headers['x-agent-token'] && !v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return; }
           if (req.headers['x-agent-token'] && !v2ToolEnabled('getPrompt')) { sendJson({ ok: false, error: '工具未启用：qq_get_prompt' }, 403); return; }
           const st = getSocialV2State(key);
-          // 让 prompt 里的表情摘要尽量新鲜：按 TTL 同步一次 QQ 收藏表情（失败不阻塞）。
-          if (cfg.socialV2?.sticker?.enabled !== false) {
-            try { await syncStickerLibrary(false); } catch {}
-          }
           const roleState = readRoleState();
           const toolMap = {
             getPrompt: 'qq_get_prompt',
@@ -5213,7 +4815,7 @@ async function main() {
             slangQuery: 'qq_slang_query',
             slangSubmit: 'qq_slang_submit',
             getImages: 'qq_get_message_images',
-            getForwardMsg: 'qq_get_forward_msg',
+
             sendPoke: 'qq_send_poke',
             listStickers: 'qq_list_stickers',
             getStickerImage: 'qq_get_sticker_image',
@@ -5262,8 +4864,8 @@ async function main() {
             },
             stickers: {
               enabled: cfg.socialV2?.sticker?.enabled !== false,
-              total: stickerEntries.length,
-              context: cfg.socialV2?.sticker?.includeInPrompt !== false ? buildStickerContext(stickerEntries, cfg.socialV2?.sticker?.promptMaxStickers ?? 8, key) : '',
+              total: visibleStickers(stickerEntries,canonicalV2Key(key)??'').length,
+              context: cfg.socialV2?.sticker?.includeInPrompt !== false ? buildStickerContext(visibleStickers(stickerEntries,canonicalV2Key(key)??''), cfg.socialV2?.sticker?.promptMaxStickers ?? 8, key) : '',
               strategy: cfg.socialV2?.sticker?.includeInPrompt !== false ? buildStickerStrategyHint() : ''
             },
             // 语音库摘要：让 AI 一开始就知道有哪些语音可发（真发之前用 qq_list_voices 看详情）。
@@ -5814,8 +5416,8 @@ async function main() {
             sendJson({ ok: false, error: '静默模式已开启，当前不允许发送' }, 403);
             return;
           }
-          if (replyToMessageId !== undefined && replyToMessageId !== null && String(replyToMessageId).trim() !== '' && !/^-?[1-9]\d*$/.test(String(replyToMessageId).trim())) {
-            sendJson({ ok: false, error: 'replyToMessageId 必须是非零整数（消息 id 可能为负数）' }, 400);
+          if (replyToMessageId !== undefined && replyToMessageId !== null && String(replyToMessageId).trim() !== '' && !/^[1-9]\d*$/.test(String(replyToMessageId).trim())) {
+            sendJson({ ok: false, error: 'replyToMessageId 必须是正整数（桥接本地消息 ID 或当前会话 seq）' }, 400);
             return;
           }
           const sendCfg = cfg.socialV2?.send ?? {};
@@ -5836,7 +5438,7 @@ async function main() {
             }
           }
           const delays = computeGapsV2(messages, gapMode, gapMs, gaps, sendCfg);
-          // 先做发送频率检查并预占额度，再解析引用目标，避免未限流的引用查询打爆 OneBot。
+
           const st = getSocialV2State(key);
           const now = Date.now();
           const maxPerMinute = Number(sendCfg.maxSendPerMinute) || 0;
@@ -5946,7 +5548,7 @@ async function main() {
           }
           st.sendTimes.push(now);
           if (st.sendTimes.length > 500) st.sendTimes = st.sendTimes.slice(-500);
-          // 成员校验是异步的（要问 OneBot）；期间操作者可能切模式/改白名单/开静默。
+
           // 拍一拍此前完全没有发送守卫，这里补上：真正发之前再确认一次。
           try {
             sendGuard();
@@ -5955,12 +5557,10 @@ async function main() {
               blocked.statusCode = 403;
               throw blocked;
             }
-            if (kind === 'group') {
-              await bot.raw('group_poke', { group_id: id, user_id: Number(targetUserId) });
-            } else {
-              // 私聊拍一拍：send_poke 自动路由到当前私聊对象
-              await bot.raw('send_poke', { user_id: id });
-            }
+            await bot.nudge(kind,id,targetUserId,()=>{
+              sendGuard();
+              if(shouldBlockSilentReply(key)) {const blocked=new Error('静默模式已开启，当前不允许拍一拍');blocked.statusCode=403;throw blocked;}
+            });
             st.lastActionAt = now;
             st.lastAiReplyAt = now;
             st.wakeConfig.noActionCount = 0;
@@ -6013,8 +5613,8 @@ async function main() {
           if (req.headers['x-agent-token'] && !v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return; }
           if (req.headers['x-agent-token'] && !v2ToolEnabled('getStickerImage')) { sendJson({ ok: false, error: '工具未启用：qq_get_sticker_image' }, 403); return; }
           try {
-            const entry = stickerForScope(await getStickerImageData(stickerId), key);
-            const fetched = await safeFetchBuffer(entry.url, MAX_MEDIA_BYTES, { allowPorts: MEDIA_FETCH_ALLOW_PORTS });
+            const entry = stickerForScope(await getStickerImageData(stickerId, canonicalV2Key(key)??''), key);
+            const fetched = await readStickerImage(entry, canonicalV2Key(key)??'');
             const dims = getImageDimensions(fetched.buffer);
             if (dims && dims.width * dims.height > MAX_MEDIA_PIXELS) {
               sendJson({ ok: false, error: `表情图片像素超限（${dims.width}x${dims.height}），已拒绝` }, 400);
@@ -6090,8 +5690,8 @@ async function main() {
           if (req.headers['x-agent-token'] && !v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return; }
           if (req.headers['x-agent-token'] && !v2ToolEnabled('setStickerRemark')) { sendJson({ ok: false, error: '工具未启用：qq_set_sticker_remark' }, 403); return; }
           try {
-            const entry = await setStickerRemarkV2(stickerId, String(body.remark ?? ''));
-            log(`[sticker] 修改 QQ 收藏表情备注 ${key}: ${entry.id} -> ${entry.desc}`);
+            const entry = await setStickerRemarkV2(stickerId, String(body.remark ?? ''), canonicalV2Key(key)??'');
+            log('[sticker] 修改本地表情备注 '+key+': '+entry.id);
             sendJson({ ok: true, key, sticker: stickerForScope(entry, key) });
           } catch (error) {
             sendJson({ ok: false, error: `修改备注失败：${error?.message ?? error}` }, 500);
@@ -6178,32 +5778,15 @@ async function main() {
             log(`[voice] (操作者) ${key} 已发送语音 ${path.basename(resolved.path)} (${sent.detail}${sent.audioMode === 'original' ? '' : '，' + sent.audioProcessing}, messageId=${sent.messageId ?? '?'})`);
             appendActivity(`${key} [voice] (操作者) 发送语音 ${path.basename(resolved.path)} (${sent.detail})`);
             // CLI 默认要落地校验（--verify 之外也能给出可信证据）；readback 仅在做"收到的语音"实验时用。
-            const verification = body.verify === false ? null : await verifyVoiceMessageSent(sent.messageId);
+            const verification = body.verify === false ? null : await verifyVoiceMessageSent(key, sent.messageId);
             let readbackText = null;
-            if (body.readback === true && sent.messageId) {
-              try {
-                const httpUrl = String(cfg.snowluma?.httpUrl || 'http://127.0.0.1:3000').replace(/\/+$/, '');
-                const res = await fetch(`${httpUrl}/fetch_ptt_text`, {
-                  method: 'POST',
-                  headers: {
-                    'content-type': 'application/json',
-                    ...(cfg.snowluma?.accessToken ? { authorization: `Bearer ${cfg.snowluma.accessToken}` } : {})
-                  },
-                  body: JSON.stringify({ message_id: String(sent.messageId) }),
-                  signal: AbortSignal.timeout(30000)
-                });
-                const rb = await res.json().catch(() => ({}));
-                if (res.ok && rb.status === 'ok' && rb.retcode === 0) readbackText = rb.data?.text ?? '';
-              } catch (error) {
-                log(`[voice] 转写回读失败：${error?.message ?? error}`);
-              }
-            }
+            if (body.readback === true) log('[voice] Lagrange.Milky 不支持 QQ 原生语音转写');
             sendJson({
               ok: true,
               ...preview,
               messageId: sent.messageId,
               verified: verification?.confirmed === true,
-              readback: readbackText,
+              readback: readbackText, ...(body.readback === true ? {readbackUnsupported:true} : {}),
               audioProcessing: sent.audioProcessing,
               volume: sent.volume,
               loudness: sent.loudness
@@ -6272,7 +5855,7 @@ async function main() {
               file: path.basename(sent.file),
               detail: sent.detail,
               audioProcessing: sent.audioProcessing,
-              // verified=true 表示已用 get_msg 回读到这条消息的 record 段（"真的发出去了"的硬证据）
+
               verified: sent.verification?.confirmed === true,
               readback: sent.readback,
               warnings: sent.warnings
@@ -6317,8 +5900,8 @@ async function main() {
           }
           if (kind === 'private' && atUserId) { sendJson({ ok: false, error: '私聊不需要 @' }, 400); return; }
           if (shouldBlockSilentReply(key)) { sendJson({ ok: false, error: '静默模式已开启，当前不允许发送' }, 403); return; }
-          if (replyToMessageId !== undefined && replyToMessageId !== null && String(replyToMessageId).trim() !== '' && !/^-?[1-9]\d*$/.test(String(replyToMessageId).trim())) {
-            sendJson({ ok: false, error: 'replyToMessageId 必须是非零整数（消息 id 可能为负数）' }, 400);
+          if (replyToMessageId !== undefined && replyToMessageId !== null && String(replyToMessageId).trim() !== '' && !/^[1-9]\d*$/.test(String(replyToMessageId).trim())) {
+            sendJson({ ok: false, error: 'replyToMessageId 必须是正整数（桥接本地消息 ID 或当前会话 seq）' }, 400);
             return;
           }
           let quotedInfo = null;
@@ -6493,18 +6076,18 @@ async function main() {
           const query = String(url.searchParams.get('query') ?? '').trim();
           const maxCount = Math.max(1, Number(cfg.socialV2?.sticker?.maxListCount) || 100);
           const count = Math.min(500, Math.max(1, Math.min(Number(url.searchParams.get('count')) || 48, maxCount)));
-          // GET 上**不再支持** refresh：强制同步是有副作用的写操作（拉 OneBot 收藏表情并落盘），
+
           // 挂在 GET 上会绕开「非 GET 必须 application/json + 同源 Origin」的 CSRF 防护。
           // 需要强制同步时请用同一路径的 POST，或控制台的 POST /api/stickers/sync。
-          const force = false;
+
           if (!key) { sendJson({ ok: false, error: 'key 不能为空' }, 400); return; }
           if (req.headers['x-agent-token'] && !agentTokenOk(key, req.headers['x-agent-token'])) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return; }
           if (req.headers['x-agent-token'] && !v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return; }
           if (req.headers['x-agent-token'] && !v2ToolEnabled('listStickers')) { sendJson({ ok: false, error: '工具未启用：qq_list_stickers' }, 403); return; }
           try {
-            const synced = await syncStickerLibrary(force);
-            const list = formatStickerList(synced?.entries ?? stickerEntries, query, count, key);
-            sendJson({ ok: true, key, ...list, syncedAt: synced?.syncedAt ?? stickerSyncedAt, fromCache: synced?.fromCache ?? false });
+
+            const list = formatStickerList(visibleStickers(stickerEntries,canonicalV2Key(key)??''), query, count, key);
+            sendJson({ ok: true, key, ...list, source: 'local', nativeSyncSupported: false });
           } catch (error) {
             sendJson({ ok: false, error: `获取表情列表失败：${error?.message ?? error}` }, 500);
           }
@@ -6517,21 +6100,15 @@ async function main() {
           const query = String(body.query ?? '').trim();
           const maxCount = Math.max(1, Number(cfg.socialV2?.sticker?.maxListCount) || 100);
           const count = Math.min(500, Math.max(1, Math.min(Number(body.count) || 48, maxCount)));
-          let force = body.refresh === true;
+
           if (!key) { sendJson({ ok: false, error: 'key 不能为空' }, 400); return; }
           if (req.headers['x-agent-token'] && !agentTokenOk(key, req.headers['x-agent-token'])) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return; }
           if (req.headers['x-agent-token'] && !v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return; }
           if (req.headers['x-agent-token'] && !v2ToolEnabled('listStickers')) { sendJson({ ok: false, error: '工具未启用：qq_list_stickers' }, 403); return; }
-          // AI 强制刷新加最小间隔，避免反复调用 OneBot 表情接口造成限频/负载。
-          if (req.headers['x-agent-token'] && force) {
-            const now = Date.now();
-            if (now - lastForcedAgentStickerSync < 10000) force = false;
-            else lastForcedAgentStickerSync = now;
-          }
           try {
-            const synced = await syncStickerLibrary(force);
-            const list = formatStickerList(synced?.entries ?? stickerEntries, query, count, key);
-            sendJson({ ok: true, key, ...list, syncedAt: synced?.syncedAt ?? stickerSyncedAt, fromCache: synced?.fromCache ?? false });
+
+            const list = formatStickerList(visibleStickers(stickerEntries,canonicalV2Key(key)??''), query, count, key);
+            sendJson({ ok: true, key, ...list, source: 'local', nativeSyncSupported: false });
           } catch (error) {
             sendJson({ ok: false, error: `获取表情列表失败：${error?.message ?? error}` }, 500);
           }
@@ -6544,20 +6121,11 @@ async function main() {
           const count = Math.min(500, Math.max(1, Math.min(Number(url.searchParams.get('count')) || 48, maxCount)));
           // GET 不再触发强制同步（写副作用不能挂在读接口上）：请用 POST /api/stickers/sync。
           try {
-            const synced = await syncStickerLibrary(false);
-            const list = formatStickerList(synced?.entries ?? stickerEntries, query, count);
-            sendJson({ ok: true, ...list, syncedAt: synced?.syncedAt ?? stickerSyncedAt, fromCache: synced?.fromCache ?? false, writable: stickerStoreWritable });
+
+            const list = formatStickerList(stickerEntries, query, count);
+            sendJson({ ok: true, ...list, source: 'local', nativeSyncSupported: false, writable: stickerStoreWritable });
           } catch (error) {
             sendJson({ ok: false, error: `获取表情失败：${error?.message ?? error}` }, 500);
-          }
-          return;
-        }
-        if (req.method === 'POST' && url.pathname === '/api/stickers/sync') {
-          try {
-            const synced = await syncStickerLibrary(true);
-            sendJson({ ok: true, total: synced?.entries?.length ?? stickerEntries.length, syncedAt: synced?.syncedAt ?? stickerSyncedAt });
-          } catch (error) {
-            sendJson({ ok: false, error: `同步表情失败：${error?.message ?? error}` }, 500);
           }
           return;
         }
@@ -6999,151 +6567,13 @@ async function main() {
                 };
               }
             }
-            // 无论 info 来自本地还是 OneBot，只要本地有 found 就补充转发字段，避免提示词与实现不一致。
+
             if (info && found) Object.assign(info, forwardFields);
             // 正文本就是 200 字符预览；显式告知截断，避免模型把预览当成全文。
             if (info) info.textTruncated = String(info.text ?? '').length >= 200;
             sendJson({ ok: true, key, messageId, info });
           } catch (error) {
             sendJson({ ok: false, error: `获取消息详情失败：${error?.message ?? error}` }, 500);
-          }
-          return;
-        }
-        // ── 合并转发消息查询端点（MCP qq_get_forward_msg 走这里） ────────────
-        if (req.method === 'GET' && url.pathname === '/api/socialV2/forward-message') {
-          const key = String(url.searchParams.get('key') ?? '').trim();
-          const id = String(url.searchParams.get('id') ?? '').trim();
-          const agentToken = String(req.headers['x-agent-token'] ?? '').trim();
-          const keyMatch = /^(group|private):(\d+)$/.exec(key);
-          if (!keyMatch) { sendJson({ ok: false, error: 'key 格式应为 group:群号 或 private:QQ号' }, 400); return; }
-          if (!id) { sendJson({ ok: false, error: 'id 不能为空' }, 400); return; }
-          if (currentMode !== 'reserved2') {
-            sendJson({ ok: false, error: '合并转发查看仅 reserved2 模式可用' }, 403);
-            return;
-          }
-          if (!agentToken) {
-            sendJson({ ok: false, error: 'reserved2 模式读取合并转发必须携带 agent token' }, 403);
-            return;
-          }
-          if (!agentTokenOk(key, agentToken)) {
-            sendJson({ ok: false, error: 'agent token 无效' }, 403);
-            return;
-          }
-          const kind = keyMatch[1];
-          const num = Number(keyMatch[2]);
-          if (!Number.isFinite(num) || num <= 0 || !modeAllowed(key, kind, num, cfg, currentMode)) {
-            sendJson({ ok: false, error: '当前模式不允许读取该会话' }, 403);
-            return;
-          }
-          if (!v2ToolEnabled('getForwardMsg')) {
-            sendJson({ ok: false, error: '工具未启用：qq_get_forward_msg' }, 403);
-            return;
-          }
-          // 安全边界：只允许读取本会话确实收到过的 forward id，防止 AI 任意探测/跨会话读取
-          const st = getSocialV2State(key);
-          const seenInRecent = (st?.recentMessages || []).some((m) => Array.isArray(m?.forwardIds) && m.forwardIds.includes(id));
-          const seenInUnread = (st?.unread || []).some((m) => Array.isArray(m?.forwardIds) && m.forwardIds.includes(id));
-          const seenInMemory = seenForwardIds.get(key)?.has(id) === true;
-          if (!seenInRecent && !seenInUnread && !seenInMemory) {
-            sendJson({ ok: false, error: '该转发消息 id 不在当前会话可见范围内，拒绝读取' }, 404);
-            return;
-          }
-          try {
-            const data = await bot.raw('get_forward_msg', { id });
-            const formatted = formatForwardResponse(data);
-            const remember = (fid) => {
-              if (!fid) return;
-              let set = seenForwardIds.get(key);
-              if (!set) {
-                set = new Set();
-                seenForwardIds.set(key, set);
-              }
-              set.add(fid);
-              if (set.size > 1000) {
-                for (const old of set) {
-                  set.delete(old);
-                  if (set.size <= 1000) break;
-                }
-              }
-            };
-            // 把本层出现的嵌套 forward id 登记为“本会话已见过”，AI 后续可直接再次读取。
-            for (const m of formatted.messages || []) {
-              for (const fid of m.nestedForwardIds || []) remember(fid);
-            }
-            // 抓取嵌套转发的前几条作为预览，让 AI 不需要二次调用也能先看到内容。
-            const nestedPreviews = [];
-            const nestedIds = [];
-            const seenNested = new Set();
-            for (const m of formatted.messages || []) {
-              for (const fid of m.nestedForwardIds || []) {
-                if (!seenNested.has(fid) && nestedIds.length < 5) {
-                  seenNested.add(fid);
-                  nestedIds.push(fid);
-                }
-              }
-            }
-            for (const fid of nestedIds) {
-              try {
-                const ndata = await bot.raw('get_forward_msg', { id: fid });
-                const nfmt = formatForwardResponse(ndata, { maxMessages: 3, maxCharsPerMessage: 120 });
-                for (const nm of nfmt.messages || []) {
-                  for (const nfid of nm.nestedForwardIds || []) remember(nfid);
-                }
-                nestedPreviews.push({ id: fid, ...nfmt });
-              } catch (error) {
-                log(`嵌套转发预览失败 ${key} ${fid}:`, error?.message ?? error);
-                nestedPreviews.push({ id: fid, error: '嵌套转发读取失败' });
-              }
-            }
-            // 把本层出现的媒体登记为「本会话确实见过」，供 qq_get_forward_media 取图。
-            // 与 seenForwardIds 是同一套思路：只允许取回本会话见过的转发内容。
-            rememberForwardMedia(key, formatted.messages || []);
-            sendJson({ ok: true, key, id, ...formatted, nestedPreviews });
-          } catch (error) {
-            log(`合并转发查询失败 ${key} ${id}: ${error?.message ?? error}`);
-            sendJson({ ok: false, error: `合并转发查询失败：${error?.message ?? error}` }, 500);
-          }
-          return;
-        }
-        if (req.method === 'POST' && url.pathname === '/api/socialV2/forward-media') {
-          const body = await readBody();
-          const key = String(body.key ?? '').trim();
-          const requestedMedia = Array.isArray(body.media) ? body.media : [];
-          if (!key) { sendJson({ ok: false, error: 'key 不能为空' }, 400); return; }
-          if (req.headers['x-agent-token'] && !agentTokenOk(key, req.headers['x-agent-token'])) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return; }
-          if (req.headers['x-agent-token'] && !v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return; }
-          if (req.headers['x-agent-token'] && !v2ToolEnabled('getForwardMsg')) { sendJson({ ok: false, error: '工具未启用：qq_get_forward_msg' }, 403); return; }
-          if (currentMode !== 'reserved2') { sendJson({ ok: false, error: '转发媒体读取仅 reserved2 模式可用' }, 403); return; }
-          if (body.media != null && !Array.isArray(body.media)) { sendJson({ ok: false, error: 'media 必须是数组' }, 400); return; }
-          if (requestedMedia.length > MAX_MEDIA_COUNT) { sendJson({ ok: false, error: `media 数量超限（最多 ${MAX_MEDIA_COUNT} 项）` }, 400); return; }
-          // ── 只允许取回「本会话确实见过的」转发媒体 ────────────────────────────
-          //
-          // 原来这里直接把请求体的 media 交给 fetchMediaData()，而它会按 item.url /
-          // item.file 真的去下载。于是模型（或被注入的群友文本）可以**凭空编一个 URL**
-          // 让桥接去抓 —— 转发媒体的读取本该只覆盖"这条转发里确实有的图"，
-          // 而不是"调用方说它有什么"。
-          //
-          // 与 qq_get_forward_msg 的 seenForwardIds 校验是同一套边界：那个校验保证
-          // "只能读本会话见过的 forward id"，这个保证"只能取本会话见过的媒体"。
-          // 登记发生在 qq_get_forward_msg 成功返回时（rememberForwardMedia）。
-          const refs = forwardMediaRefs.get(canonicalV2Key(key));
-          const media = [];
-          for (const requested of requestedMedia) {
-            const ref = forwardMediaKey(requested);
-            const record = ref && refs?.get(ref);
-            if (!record || record.until <= Date.now()) {
-              sendJson({ ok: false, error: '媒体不在当前会话已读取的转发节点中' }, 403);
-              return;
-            }
-            media.push({ ...record.media });
-          }
-          if (!media.length) { sendJson({ ok: true, key, media: [], images: [] }); return; }
-          try {
-            const images = await fetchMediaData(media);
-            sendJson({ ok: true, key, media, images });
-          } catch (error) {
-            log(`转发媒体读取失败 ${key}:`, error?.message ?? error);
-            sendJson({ ok: false, error: `转发媒体读取失败：${error?.message ?? error}` }, 500);
           }
           return;
         }
@@ -7207,13 +6637,7 @@ async function main() {
           if (req.headers['x-agent-token'] && !v2ToolEnabled('getGroupMembers')) { sendJson({ ok: false, error: '工具未启用：qq_get_group_members' }, 403); return; }
           const groupId = Number(groupMatch[1]);
           try {
-            let response;
-            try {
-              response = await bot.request('get_group_member_list', { group_id: groupId });
-            } catch (wsError) {
-              // 与表情库同步同一条原则：WS 挂了不代表网关挂了，读接口走 HTTP 兜底。
-              response = await onebotHttpAction('get_group_member_list', { group_id: groupId });
-            }
+            const response = await bot.getGroupMemberList(groupId);
             const payload = response && typeof response === 'object' && response.data !== undefined ? response.data : response;
             const raw = Array.isArray(payload) ? payload : (Array.isArray(payload?.data) ? payload.data : null);
             if (!raw) { sendJson({ ok: false, error: '网关返回的成员列表格式异常，已拒绝' }, 502); return; }
@@ -7585,8 +7009,8 @@ async function main() {
             sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403);
             return;
           }
-          if (replyToMessageId !== undefined && replyToMessageId !== null && String(replyToMessageId).trim() !== '' && !/^-?[1-9]\d*$/.test(String(replyToMessageId).trim())) {
-            sendJson({ ok: false, error: 'replyToMessageId 必须是非零整数（消息 id 可能为负数）' }, 400);
+          if (replyToMessageId !== undefined && replyToMessageId !== null && String(replyToMessageId).trim() !== '' && !/^[1-9]\d*$/.test(String(replyToMessageId).trim())) {
+            sendJson({ ok: false, error: 'replyToMessageId 必须是正整数（桥接本地消息 ID 或当前会话 seq）' }, 400);
             return;
           }
           let quotedInfo = null;
@@ -7698,7 +7122,7 @@ async function main() {
           wakeConfigMissCount.delete(key);
           forgetAgentToken(key);
           socialV2.conversations.delete(key);
-          seenForwardIds.delete(key);
+
           saveSocialV2State();
           saveState();
           // 归档只隐藏会话，不终止 DSH 侧排队的工作；先清队列并取消当前回合。
@@ -7746,7 +7170,7 @@ async function main() {
           social.states.clear();
           social.recentMessages.clear();
           messageMediaStore.clear();
-          seenForwardIds.clear();
+
           social.pendingSummaries.clear();
           social.silentContext.clear();
           social.silentTurns.clear();
@@ -7784,7 +7208,6 @@ async function main() {
             // 而重启这条路径以前直接 process.exit，500ms 窗口内改动的唤醒配置/计数器会丢。
             try { saveState(); } catch (error) { log('重启前保存会话映射失败:', error?.message ?? error); }
             try { saveSocialV2State(); } catch (error) { log('重启前保存二代会话状态失败:', error?.message ?? error); }
-            releaseLock();
             process.exit(0);
           }, 500);
           return;
@@ -7869,8 +7292,7 @@ async function main() {
       sendChain = sendChain
         .then(async () => {
           assertSendAllowed();
-          if (kind === 'private') await withTimeout(bot.sendPrivateMessage(Number(id), text(escapeCqText(part))), SEND_TIMEOUT_MS, `QQ发送 ${kind}:${id}`);
-          else await withTimeout(bot.sendGroupMessage(Number(id), text(escapeCqText(part))), SEND_TIMEOUT_MS, `QQ发送 ${kind}:${id}`);
+          await bot.send(kind,Number(id),text(part),{beforeSend:assertSendAllowed,timeoutMs:SEND_TIMEOUT_MS});
         })
         .catch((error) => {
           lastSendFailed.set(key, true);
@@ -8062,8 +7484,7 @@ async function main() {
       sendChain = sendChain
         .then(async () => {
           assertSendAllowed();
-          if (kind === 'private') await withTimeout(bot.sendPrivateMessage(Number(id), text(escapeCqText(msg))), SEND_TIMEOUT_MS, `QQ发送 ${kind}:${id}`);
-          else await withTimeout(bot.sendGroupMessage(Number(id), text(escapeCqText(msg))), SEND_TIMEOUT_MS, `QQ发送 ${kind}:${id}`);
+          await bot.send(kind,Number(id),text(msg),{beforeSend:assertSendAllowed,timeoutMs:SEND_TIMEOUT_MS});
           sent.push(msg);
         })
         .catch((error) => {
@@ -8083,11 +7504,11 @@ async function main() {
   }
 
 
-  async function onebotSend(kind, id, message, replyToMessageId, atUserId = null) {
+  async function sendQQSegments(kind, id, message, replyToMessageId, atUserId = null, beforeSend) {
     const segments = [];
     if (replyToMessageId !== undefined && replyToMessageId !== null && String(replyToMessageId).trim() !== '') {
       const rid = String(replyToMessageId).trim();
-      if (!/^-?[1-9]\d*$/.test(rid)) throw new Error('replyToMessageId 必须是非零整数（消息 id 可能为负数）');
+      if (!/^[1-9]\d*$/.test(rid)) throw new Error('replyToMessageId 必须是正整数（桥接本地消息 ID 或当前会话 seq）');
       segments.push({ type: 'reply', data: { id: rid } });
     }
     if (atUserId !== undefined && atUserId !== null && String(atUserId).trim() !== '') {
@@ -8102,25 +7523,8 @@ async function main() {
       log(`发送内容包含会话令牌，已阻止发送 (${kind}:${id})`);
       throw new Error('发送内容包含会话令牌，已阻止发送');
     }
-    segments.push({ type: 'text', data: { text: escapeCqText(rawMessage) } });
-    const action = kind === 'private' ? 'send_private_msg' : 'send_group_msg';
-    const params = kind === 'private' ? { user_id: Number(id), message: segments } : { group_id: Number(id), message: segments };
-    const httpUrl = String(cfg.snowluma?.httpUrl || 'http://127.0.0.1:3000').replace(/\/+$/, '');
-    const res = await fetch(`${httpUrl}/${action}`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        ...(cfg.snowluma?.accessToken ? { authorization: `Bearer ${cfg.snowluma.accessToken}` } : {})
-      },
-      body: JSON.stringify(params),
-      signal: AbortSignal.timeout(15000)
-    });
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok || body.status !== 'ok' || body.retcode !== 0) {
-      const hint = res.status === 426 ? '（HTTP 426：snowluma.httpUrl 可能指向了 WebSocket 端口，请检查 config.json 的 snowluma.httpUrl 是否为 OneBot HTTP API 地址）' : '';
-      throw new Error(`OneBot ${action} 失败: ${body.wording || body.retcode || res.status}${hint}`);
-    }
-    return body.data;
+    segments.push({ type: 'text', data: { text: rawMessage } });
+    return bot.send(kind,id,segments,{beforeSend});
   }
 
   // ── 图片/表情字节解析（供一代自动内联与二代按需工具） ────────────────────
@@ -8194,20 +7598,6 @@ async function main() {
     return null;
   }
 
-  function base64FromMaybe(value) {
-    if (typeof value !== 'string') return null;
-    const s = value.trim();
-    if (!s) return null;
-    if (s.startsWith('base64://')) return s.slice('base64://'.length).replace(/\s/g, '');
-    if (s.startsWith('data:image/')) {
-      const idx = s.indexOf(',');
-      if (idx >= 0) return s.slice(idx + 1).replace(/\s/g, '');
-    }
-    // 纯 base64（允许少量空白）
-    if (/^[A-Za-z0-9+/=\s]+$/.test(s)) return s.replace(/\s/g, '');
-    return null;
-  }
-
   // 媒体上限（config.json 可调，但必须收敛到安全区间）：
   //   maxBytes  —— 单条消息里图片/表情的总字节上限。8MB 能覆盖绝大多数动图表情；
   //                太大会让 base64 常驻内存（×1.33）并拖慢 DSH 上传。
@@ -8246,7 +7636,7 @@ async function main() {
   //      动图在桥接侧抽帧拼图后，信息量反而更高（实测 4.83MB/200 帧 → 92KB/269ms）。
   //
   // 上限默认值见 media-normalize.js 的 MEDIA_DEFAULTS；config.json 的 socialV2.media 可覆盖。
-  // ⚠️ 只用于**喂模型**的出口。collectStickerV2 走 fetchOneBotImage 的原始字节，不能经过这里，
+  // ⚠️ 只用于**喂模型**的出口。collectStickerV2 走 fetchMilkyImage 的原始字节，不能经过这里，
   //    否则收藏下来的表情会变成拼图/降采样版本。
   const modelMediaLimits = (() => {
     const m = cfg.socialV2?.media ?? {};
@@ -8277,34 +7667,9 @@ async function main() {
     return out;
   }
 
-  function isSafeLocalMediaPath(filePath) {
-    try {
-      const real = fs.realpathSync(String(filePath));
-      const homeDir = cfg.snowluma?.homeDir ? String(cfg.snowluma.homeDir) : null;
-      if (!homeDir) return false;
-      const realHome = fs.realpathSync(homeDir);
-      return real === realHome || real.startsWith(realHome + path.sep);
-    } catch {
-      return false;
-    }
-  }
-
-  // OneBot 图片 file 字段只应接受简单缓存文件名；拒绝路径、URL、盘符、协议前缀等，
-  // 防止把任意本地路径/内网 URL 交给网关 get_image 造成 SSRF/任意文件读取。
-  function isProbablySafeImageFileRef(file) {
-    const s = String(file ?? '').trim();
-    if (!s || s.length > 512) return false;
-    if (/[\u0000-\u001f\u007f]/.test(s)) return false;
-    if (/[\\/]/.test(s)) return false;
-    if (/^[a-zA-Z]:/.test(s)) return false;
-    if (/^(file|https?|base64|data):/i.test(s)) return false;
-    if (s.includes('..')) return false;
-    return /^[\w.+=@-]+$/.test(s);
-  }
-
   // QQ 表情包 CDN 的地址可以只靠 emoji_id 推出来（实测形态：
   // https://gxh.vip.qq.com/club/item/parcel/item/<id 前两位>/<id>/raw300.gif）。
-  // 市场表情不在网关缓存里（get_image 返回 image not found in cache），url 又可能缺失，
+
   // 这条兜底能救回这一类；只接受纯十六进制 id，绝不把任意字符串拼进 URL。
   function emojiCdnCandidates(emojiId) {
     const id = String(emojiId ?? '').trim();
@@ -8333,110 +7698,27 @@ async function main() {
     return { buffer: buf, mimeType: mimeFromBuffer(buf) };
   }
 
-  async function fetchOneBotImage(media) {
-    // 表情包（市场/收藏表情）优先走 CDN：get_image 对市场表情必然失败
-    // （SnowLuma 缓存里没有该文件），先试 URL 能省一次失败往返，也更可靠。
-    const emojiId = String(media.emojiId || emojiIdFromFileName(media.file) || '');
-    const isSticker = media.kind === 'sticker' || !!emojiId || String(media.subType || '') === '1';
-    const label = isSticker ? '表情' : '图片';
-    const failures = [];
-    const urls = [];
-    const pushUrl = (raw) => {
-      const s = String(raw ?? '').trim();
-      if (!/^https?:\/\//i.test(s) || urls.includes(s)) return;
-      urls.push(s);
-    };
-    pushUrl(media.url);
-    for (const candidate of emojiCdnCandidates(emojiId)) pushUrl(candidate);
-
-    const tryUrls = async () => {
-      for (const url of urls) {
-        try {
-          const fetched = await safeFetchBuffer(url, MAX_MEDIA_BYTES, { allowPorts: MEDIA_FETCH_ALLOW_PORTS });
-          const accepted = acceptImageBuffer(fetched.buffer, `${label} URL `);
-          if (accepted) return { ...accepted, mimeType: accepted.mimeType || mimeFromUrl(url) };
-          failures.push(`${url} 不是有效图片`);
-        } catch (error) {
-          failures.push(`${url}: ${error?.message ?? error}`);
-        }
-      }
-      return null;
-    };
-    // 只有 file 是安全缓存文件名时才允许交给网关（防任意路径/内网 URL 注入）。
-    const tryGetImage = async () => {
-      if (!(media.kind === 'image' || media.kind === 'sticker')) return null;
-      if (!media.file || !isProbablySafeImageFileRef(media.file)) return null;
+  async function fetchMilkyImage(media) {
+    // Only safe-fetch downloads content. Resource IDs are opaque, not local paths or URLs.
+    const urls = [media.url, ...emojiCdnCandidates(media.emojiId || emojiIdFromFileName(media.file))];
+    const tried = new Set();
+    async function tryUrl(url) {
+      if (typeof url !== 'string' || !/^https?:\/\//i.test(url) || tried.has(url)) return null;
+      tried.add(url);
       try {
-        const info = await bot.getImage({ file: String(media.file) });
-        const obj = info && typeof info === 'object' ? info : {};
-        const base64 = base64FromMaybe(obj.data) || base64FromMaybe(obj.base64) || base64FromMaybe(obj.file);
-        if (base64) {
-          // 粗略估计 base64 解码后大小，超限直接拒绝，避免超大字符串撑爆内存
-          if (base64.length * 3 / 4 <= MAX_MEDIA_BYTES) {
-            const accepted = acceptImageBuffer(Buffer.from(base64, 'base64'), 'get_image 返回的图片');
-            if (accepted) return accepted;
-          } else {
-            log(`get_image 返回的图片 base64 超限，已跳过（${Math.round(base64.length * 3 / 4 / 1024)}KB）`);
-          }
-        }
-        if (obj.url) {
-          try {
-            const fetched = await safeFetchBuffer(String(obj.url), MAX_MEDIA_BYTES, { allowPorts: MEDIA_FETCH_ALLOW_PORTS });
-            const accepted = acceptImageBuffer(fetched.buffer, 'get_image URL 图片');
-            if (accepted) return { ...accepted, mimeType: accepted.mimeType || mimeFromUrl(obj.url) };
-          } catch (error) {
-            failures.push(`get_image url: ${error?.message ?? error}`);
-          }
-        }
-        if (typeof obj.file === 'string' && !obj.file.startsWith('base64://') && fs.existsSync(obj.file) && isSafeLocalMediaPath(obj.file)) {
-          const stat = fs.statSync(obj.file);
-          if (stat.size > MAX_MEDIA_BYTES) {
-            log(`本地图片文件超限，已跳过（${Math.round(stat.size / 1024)}KB）`);
-          } else {
-            const accepted = acceptImageBuffer(fs.readFileSync(obj.file), '本地图片');
-            if (accepted) return accepted;
-          }
-        }
-      } catch (error) {
-        failures.push(`get_image: ${error?.message ?? error}`);
-      }
-      return null;
-    };
-
-    const result = isSticker
-      ? (await tryUrls()) ?? (await tryGetImage())
-      : (await tryGetImage()) ?? (await tryUrls());
-    if (result) return result;
-    if (failures.length) {
-      log(`[media] ${label}获取失败（${failures.length} 次尝试）：${failures.slice(0, 3).join(' | ')}`);
+        const fetched=await safeFetchBuffer(url,MAX_MEDIA_BYTES,{allowPorts:MEDIA_FETCH_ALLOW_PORTS});
+        return acceptImageBuffer(fetched.buffer,'Milky 图片');
+      } catch { return null; }
+    }
+    for (const url of urls) { const result=await tryUrl(url); if(result)return result; }
+    if (media.resourceId) {
+      try { return await tryUrl(await bot.getResourceTempUrl(media.resourceId)); } catch {}
     }
     return null;
   }
-
   async function fetchFaceMedia(media) {
-    const faceId = Number(media.faceId);
-    // 系统小表情（face 段）：只有数字 id 才有对应实体；拿不到时至少保留 summary 文案。
-    const fallbackText = media.summary ? `[表情:${media.summary}]` : `[表情#${media.faceId}]`;
-    if (!Number.isInteger(faceId)) return { text: fallbackText };
-    try {
-      const face = await bot.fetchFaceEntity(faceId);
-      if (face && typeof face === 'object') {
-        const desc = face.q_des || (Array.isArray(face.emoji_name_alias) && face.emoji_name_alias[0]) || '';
-        if (face.url) {
-          try {
-            const fetched = await safeFetchBuffer(String(face.url), MAX_MEDIA_BYTES, { allowPorts: MEDIA_FETCH_ALLOW_PORTS });
-            const accepted = acceptImageBuffer(fetched.buffer, '表情图片');
-            if (accepted) return { ...accepted, mimeType: accepted.mimeType || mimeFromUrl(face.url), text: desc ? `[表情:${desc}]` : '' };
-          } catch (error) {
-            log(`表情图片抓取失败: ${error?.message ?? error}`);
-          }
-        }
-        return { text: desc ? `[表情:${desc}]` : fallbackText };
-      }
-    } catch (error) {
-      log(`fetchFaceEntity 失败: ${error?.message ?? error}`);
-    }
-    return { text: fallbackText };
+    // The inspected implementation does not expose a face-entity lookup.
+    return {text:media.summary?'[表情:'+media.summary+']':'[表情#'+media.faceId+']'};
   }
 
   async function resolveMediaList(mediaList) {
@@ -8469,7 +7751,7 @@ async function main() {
           parts.push({ type: 'text', text: face.text || `[表情#${media.faceId}]` });
         }
       } else {
-        const img = await fetchOneBotImage(media);
+        const img = await fetchMilkyImage(media);
         const sticker = media.kind === 'sticker';
         const summary = sticker && media.summary ? `:${String(media.summary).slice(0, 20)}` : '';
         const label = sticker ? (summary ? `[表情${summary}]` : `[表情${index}]`) : `[图片${index}]`;
@@ -8527,14 +7809,14 @@ async function main() {
           out.push({ index, kind: 'face', faceId: media.faceId ? String(media.faceId) : undefined, text: face.text || `[表情#${media.faceId}]` });
         }
       } else {
-        const img = await fetchOneBotImage(media);
+        const img = await fetchMilkyImage(media);
         const kind = media.kind === 'sticker' ? 'sticker' : 'image';
         const noun = kind === 'sticker' ? '表情' : '图片';
         const base = {
           index,
           kind,
-          ...(media.file ? { file: String(media.file) } : {}),
-          ...(media.url ? { url: String(media.url) } : {}),
+
+
           ...(media.emojiId ? { emojiId: String(media.emojiId) } : {}),
           ...(media.summary ? { summary: String(media.summary) } : {}),
           ...(media.subType ? { subType: String(media.subType) } : {})
@@ -8565,7 +7847,7 @@ async function main() {
   function mediaHintFor(key, messageRef, mediaList) {
     if (!Array.isArray(mediaList) || mediaList.length === 0 || !messageRef) return '';
     if (currentMode === 'reserved2') {
-      return `\n【图片/表情】本条消息包含 ${mediaList.length} 个图片/表情（消息ID=${messageRef}）。如需要查看/识别，请调用 mcp__snowluma__qq_get_message_images，参数 key="${key}", messageId="${messageRef}"。`;
+      return `\n【图片/表情】本条消息包含 ${mediaList.length} 个图片/表情（消息ID=${messageRef}）。如需要查看/识别，请调用 mcp__qq__qq_get_message_images，参数 key="${key}", messageId="${messageRef}"。`;
     }
     return `\n【图片/表情】本条消息包含 ${mediaList.length} 个图片/表情（消息ID=${messageRef}）。`;
   }
@@ -8638,7 +7920,7 @@ async function main() {
 
   function sendMessagesV2(key, messages, delays, replyToMessageId, atUserId = null) {
     // 先审计整批：令牌可被拆成多段，每段都短于逐条闸门的 12 字符窗口。
-    // 必须在发送第一段前拒绝；onebotSend 仍会在实际发送时再次检查单条。
+    // 必须在发送第一段前拒绝；sendQQSegments 仍会在实际发送时再次检查单条。
     if (hasKnownTokenFragment(messages.join(''))) {
       log(`发送内容包含会话令牌，已阻止整批发送 (${key})`);
       return Promise.reject(new Error('发送内容包含会话令牌，已阻止发送'));
@@ -8655,7 +7937,7 @@ async function main() {
       sendChain = sendChain
         .then(async () => {
           assertSendAllowed();
-          await onebotSend(kind, id, msg, useReply, useAt);
+          await sendQQSegments(kind, id, msg, useReply, useAt, assertSendAllowed);
           sent.push(msg);
         })
         .catch((error) => {
@@ -8913,12 +8195,12 @@ async function main() {
     if (min > max) [min, max] = [max, min];
     return Math.floor(min + Math.random() * (max - min + 1));
   };
-  let selfNickname = 'deepseek'; // 机器人昵称（小写；启动时从网关获取，识别"被提到"用）
+  let selfNickname = String(milkyLogin.nickname??'').toLowerCase();
   // 给 agent 看的身份（保留原始大小写）与机器人自己的 QQ 号。
   // 为什么必须单独存：消息里只有 "@樰" 这一串文本，agent 没有任何途径知道"樰"就是它自己，
   // 于是会把 @自己 当成 @别人、已读不回（issue #29）。昵称与 QQ 号要显式写进 prompt。
-  let selfDisplayName = '';
-  let selfUserId = '';
+  let selfDisplayName = String(milkyLogin.nickname??'');
+  let selfUserId = String(milkyLogin.uin);
   const SILENT_TURN_TIMEOUT_MS = 300000; // 摘要静默名额 5 分钟未消费则作废，避免吞掉后续正常回复
   const social = {
     states: new Map(),             // key -> { phase: 'idle'|'active'|'probing'|'exiting', lastCheckAt, nextCheckAt, lastActiveMessageAt, activeEnteredAt, activeDeadlineAt, activeExitAt, probeDeadline }
@@ -8941,56 +8223,12 @@ async function main() {
   // 二代模式则直接存在 socialV2 会话的 recentMessages/unread 消息对象上。
   const messageMediaStore = new Map();
   // 二代会话见过的 forward id（有界，避免 recentMessages 滚动淘汰后无法读取刚见过的转发）
-  const seenForwardIds = new Map(); // key -> Set<string>
+
   // 已入库的 QQ messageId（全局有界 LRU）。用于把重复投递的同一条消息变成幂等操作
   // —— 上游健康检查 / WS 重连 / 网关重试都会重复投递，不去重会让 unread 虚高、
   // 已读水位多走一格（水位只增不减，走多了就再也回不来）。
   const seenMessageIds = new Set();
   const MAX_SEEN_MESSAGE_IDS = 500;
-
-  // 本会话「确实见过的」转发媒体登记表：key -> Map<ref, { media, until }>。
-  //
-  // 为什么需要：qq_get_forward_msg 有 seenForwardIds 校验（只能读本会话见过的
-  // forward id），但 forward-media 接口原来**直接信任请求体的 media** 并真的去下载。
-  // 于是模型可以凭空编一个 URL 让桥接去抓 —— 校验必须落在「这个媒体是不是本会话见过的」，
-  // 而不是「调用方说它是什么」。登记发生在 qq_get_forward_msg 成功返回时。
-  const forwardMediaRefs = new Map();
-  const FORWARD_MEDIA_TTL_MS = 10 * 60 * 1000;
-  const MAX_FORWARD_MEDIA_REFS = 1000;
-
-  /** 把一个媒体项归一化成可比较的引用串；不合法（缺字段/超长）返回 ''。 */
-  function forwardMediaKey(item) {
-    if (!item || typeof item !== 'object') return '';
-    const kind = item.kind === 'face' ? 'face' : 'image';
-    const values = ['file', 'url', 'faceId'].map((name) => (item[name] == null ? '' : String(item[name])));
-    if (!values.some(Boolean)) return '';
-    if (values.some((v) => v.length > 8192)) return '';
-    return JSON.stringify([kind, ...values]);
-  }
-
-  /** 登记一批转发消息里的媒体（来自 get_forward_msg 的返回值，不是请求体）。 */
-  function rememberForwardMedia(key, messages) {
-    const canonical = canonicalV2Key(key);
-    if (!canonical) return;
-    const now = Date.now();
-    // 顺手清掉过期条目，避免长期运行无界增长。
-    for (const [owner, refs] of forwardMediaRefs) {
-      for (const [ref, record] of refs) if (record.until <= now) refs.delete(ref);
-      if (!refs.size) forwardMediaRefs.delete(owner);
-    }
-    const refs = forwardMediaRefs.get(canonical) ?? new Map();
-    for (const message of Array.isArray(messages) ? messages : []) {
-      for (const item of message?.media ?? []) {
-        const ref = forwardMediaKey(item);
-        if (!ref) continue;
-        const media = { kind: item.kind === 'face' ? 'face' : 'image' };
-        for (const name of ['file', 'url', 'faceId']) if (item[name] != null) media[name] = String(item[name]);
-        refs.set(ref, { media, until: now + FORWARD_MEDIA_TTL_MS });
-      }
-    }
-    while (refs.size > MAX_FORWARD_MEDIA_REFS) refs.delete(refs.keys().next().value);
-    forwardMediaRefs.set(canonical, refs);
-  }
 
   // 归一化“指定群友发言唤醒”名单：
   // - 只保留正整数 QQ 号（字符串形式），拒绝 null/对象/“null”/非法字符等脏数据；
@@ -9292,25 +8530,6 @@ async function main() {
           refreshDefaultWakeConfigV2(st);
           rememberAgentToken(key, st.agentToken);
           socialV2.conversations.set(key, st);
-          // 重启后从已持久化的消息与 seenForwardIds 字段重建“本会话见过的 forward id”
-          {
-            const rebuilt = new Set();
-            if (Array.isArray(val.seenForwardIds)) {
-              for (const fid of val.seenForwardIds) {
-                const safe = sanitizeForwardId(fid);
-                if (safe) rebuilt.add(safe);
-              }
-            }
-            for (const m of [...(st.recentMessages || []), ...(st.unread || [])]) {
-              if (Array.isArray(m?.forwardIds)) {
-                for (const fid of m.forwardIds) {
-                  const safe = sanitizeForwardId(fid);
-                  if (safe) rebuilt.add(safe);
-                }
-              }
-            }
-            if (rebuilt.size) seenForwardIds.set(key, rebuilt);
-          }
           ensureWakeableV2(st, { skipSave: true, key });
           scheduleProactiveCheckV2(key);
         }
@@ -9361,7 +8580,7 @@ async function main() {
           activeTopics: Array.isArray(st.activeTopics) ? st.activeTopics.slice(-50) : [],
           pendingThoughts: Array.isArray(st.pendingThoughts) ? st.pendingThoughts.slice(-50) : [],
           memberImpressions: st.memberImpressions && typeof st.memberImpressions === 'object' ? st.memberImpressions : {},
-          seenForwardIds: Array.from(seenForwardIds.get(key) || []).slice(-1000)
+
         };
       }
       atomicWriteJson(SOCIAL_V2_FILE, obj);
@@ -10438,7 +9657,6 @@ async function main() {
     return kept.join('\n');
   }
 
-  // QQ 群成员名片/昵称缓存：@ 段解析用，避免每条消息都调一次 OneBot API。
   const groupMemberNameCache = new Map(); // `groupId:userId` -> { name, ts }
   const GROUP_MEMBER_NAME_TTL_MS = 5 * 60 * 1000;
   function pruneGroupMemberNameCache() {
@@ -10514,7 +9732,6 @@ async function main() {
     }
   }
 
-  // QQ 引用/回复解析缓存：messageId -> { sender, text, ts }，避免每条引用都调一次 OneBot API。
   const replyInfoCache = new Map(); // `kind:convId:messageId` -> { info, ts }
   const REPLY_INFO_TTL_MS = 10 * 60 * 1000;
   const REPLY_NEGATIVE_TTL_MS = 5 * 1000; // 失败/归属缺失只短缓存，避免一次瞬时抖动导致长时间解析失败
@@ -10541,7 +9758,7 @@ async function main() {
         replyInfoCache.set(cacheKey, { info: null, ts: Date.now() });
         return null;
       }
-      const raw = await bot.getMessage(numericId);
+      const raw = await bot.getMessage(numericId,kind,convId);
       if (!raw) {
         replyInfoCache.set(cacheKey, { info: null, ts: Date.now() });
         return null;
@@ -10653,7 +9870,7 @@ async function main() {
     const unreadLimit = Number(cfg.socialV2?.context?.unreadLimit) || 30;
     // ── messageId 去重（幂等入库）────────────────────────────────────────────
     //
-    // 上游健康检查、WS 重连、OneBot 网关重试都可能把**同一条**消息再投一次。
+
     // 不去重时同一条会被入库两次：模型看到重复消息，`unread` 长度虚高，
     // 已读水位（`lastUnreadSeq`）多走一格 —— 而水位一旦被推高就再也回不去，
     // 表现为"这条消息明明看过却算未读"或反之。
@@ -10674,14 +9891,15 @@ async function main() {
       }
     }
     // 存储层的归一化**不能只留 kind/file/url/faceId**：reserved2 的图片/表情工具
-    // （findMessageMedia → fetchOneBotImage / fetchMediaData）只从这里的产物取字段。
-    // 丢了 emojiId/subType，fetchOneBotImage 的 isSticker 判定为假 ⇒ 市场/收藏表情会先走
-    // 必然失败的 get_image、且 emoji_id 推出的 CDN 兜底整条失效（见 extractMediaFromSegments
+    // （findMessageMedia → fetchMilkyImage / fetchMediaData）只从这里的产物取字段。
+    // 丢了 emojiId/subType，fetchMilkyImage 的 isSticker 判定为假 ⇒ 市场/收藏表情会先走
+
     // 与「部分表情 20 秒超时」的根因）；丢了 summary，模型只看到「[图片1]」而不是「[表情:给你糖吃]」；
     // kind 被拍平还会让 mface（市场表情）被当成普通图片。
     const safeMedia = Array.isArray(media) ? media.map((m) => {
       const kind = m?.kind === 'face' ? 'face' : (m?.kind === 'sticker' ? 'sticker' : 'image');
       const item = { kind };
+      if (m?.resourceId) item.resourceId = String(m.resourceId);
       if (m?.file) item.file = String(m.file);
       if (m?.url) item.url = String(m.url);
       if (m?.faceId) item.faceId = String(m.faceId);
@@ -10689,23 +9907,8 @@ async function main() {
       if (m?.summary) item.summary = sanitizeMediaSummary(m.summary);
       if (m?.subType) item.subType = String(m.subType);
       return item;
-    }).filter((m) => (m.kind === 'face' ? !!m.faceId : !!(m.file || m.url || m.emojiId))) : [];
+    }).filter((m) => (m.kind === 'face' ? !!m.faceId : !!(m.resourceId || m.file || m.url || m.emojiId))) : [];
     const safeForwardIds = (Array.isArray(forwardIds) ? forwardIds : []).map(sanitizeForwardId).filter(Boolean);
-    if (safeForwardIds.length) {
-      let set = seenForwardIds.get(key);
-      if (!set) {
-        set = new Set();
-        seenForwardIds.set(key, set);
-      }
-      for (const fid of safeForwardIds) set.add(fid);
-      // 有界：最多保留 1000 个最近见过的 forward id
-      if (set.size > 1000) {
-        for (const old of set) {
-          set.delete(old);
-          if (set.size <= 1000) break;
-        }
-      }
-    }
     const msg = {
       seq: (st.lastUnreadSeq || 0) + 1,
       messageId: msgId,
@@ -11191,7 +10394,7 @@ async function main() {
     const antiAiLine = '【反AI味】你不是客服：不用有求必应，可以装傻、已读乱回、拒绝推荐；少用“一绝/真管用/保证/绝对”这类词。\n\n';
     const stickerCfg = cfg.socialV2?.sticker ?? {};
     const stickerLine = stickerCfg.enabled !== false && stickerCfg.includeInPrompt !== false
-      ? `${buildStickerStrategyHint()}\n${buildStickerContext(stickerEntries, stickerCfg.promptMaxStickers ?? 8, key)}\n\n`
+      ? `${buildStickerStrategyHint()}\n${buildStickerContext(visibleStickers(stickerEntries,canonicalV2Key(key)??''), stickerCfg.promptMaxStickers ?? 8, key)}\n\n`
       : '';
     const preSleepMs = Math.max(0, Number(cfg.socialV2?.wake?.preSleepWaitMs) || 300000);
     const proactiveLine = '【积极性】不要习惯性潜水：群里有你能接的话题就主动参与，偶尔插一句别人的话题也很正常；只有确实没话可说、对方已明确结束、或长时间没人说话时才潜水。\n\n';
@@ -11836,7 +11039,7 @@ async function main() {
           wakeConfigMissCount.delete(key);
           forgetAgentToken(key);
           socialV2.conversations.delete(key);
-          seenForwardIds.delete(key);
+
           saveSocialV2State();
           saveState();
           // 与 retireSession 一致：先终止 DSH 侧排队的工作，再归档（归档只隐藏会话）。
@@ -12124,7 +11327,7 @@ async function main() {
     const type = event?.notice_type;
     if (type !== 'group_recall' && type !== 'friend_recall') return false;
     const groupId = event?.group_id ?? event?.groupId ?? null;
-    const key = groupId != null ? convKey('group', String(groupId)) : convKey('private', String(event?.user_id ?? ''));
+    const key = groupId != null ? convKey('group', String(groupId)) : convKey('private', String(event?.peer_id ?? ''));
     const canonical = canonicalV2Key(key);
     const messageId = event?.message_id != null ? String(event.message_id) : '';
     if (!canonical || !messageId) return false;
@@ -12158,9 +11361,6 @@ async function main() {
     if (media) {
       media.delete(messageId);
       for (const m of originals) if (m.seq != null) media.delete(String(m.seq));
-    }
-    for (const m of originals) {
-      for (const fid of m.forwardIds || []) seenForwardIds.get(canonical)?.delete(String(fid));
     }
     saveSocialV2State();
     log(`已处理撤回：${canonical} messageId=${messageId}`);
@@ -12766,245 +11966,31 @@ async function main() {
     }
   }
 
-  // QQ 侧（SnowLuma OneBot WebSocket 客户端）
-  const bot = new SnowLumaWebSocketClient({
-    url: cfg.snowluma.wsUrl,
-    accessToken: cfg.snowluma.accessToken || undefined,
-    reconnect: true
+  // Native Milky event transport. Existing business handlers keep their original permission gates.
+  bot.on('open', login => {
+    selfUserId=String(login.uin);
+    selfDisplayName=String(login.nickname??'').trim();
+    selfNickname=selfDisplayName.toLowerCase();
+    log('Lagrange.Milky 已连接，账号 '+selfUserId);
   });
-
-  bot.onPrivateMessage(async (event) => {
-    // 统一按字符串比较：网关可能把 id 序列化成 number/string 混用，
-    // 用 `===` 漏掉自己发的消息会进入正常处理（reserved2 下 AI 会回答自己 / chat 下可能回复循环）。
-    if (String(event?.user_id ?? '') === String(event?.self_id ?? '')) return;
-    try { await handleIncoming('private', event.user_id, event, cfg); } catch (error) { log('处理私聊消息出错:', error?.message ?? error); }
-  });
-  bot.onGroupMessage(async (event) => {
-    if (String(event?.sender?.user_id ?? '') === String(event?.self_id ?? '')
-      || String(event?.user_id ?? '') === String(event?.self_id ?? '')) return;
-    try { await handleIncoming('group', event.group_id, event, cfg); } catch (error) { log('处理群消息出错:', error?.message ?? error); }
-  });
-  bot.onNotice('notify', async (event) => {
-    try { await handlePokeNotice(event); } catch (error) { log('处理拍一拍事件出错:', error?.message ?? error); }
-  });
-  // 撤回事件走独立的 notice_type（group_recall / friend_recall），不是 notify 的 sub_type。
-  for (const noticeType of ['group_recall', 'friend_recall']) {
-    try {
-      bot.onNotice(noticeType, async (event) => {
-        try { handleRecallNotice({ ...event, notice_type: noticeType }); }
-        catch (error) { log('处理撤回事件出错:', error?.message ?? error); }
-      });
-    } catch (error) {
-      // 不同 OneBot 实现的订阅方法可能不同；注册失败不影响主链路。
-      log(`（撤回事件订阅不可用 ${noticeType}：${error?.message ?? error}）`);
-    }
-  }
-
-  // ── 上游健康：任何事件包都算「SnowLuma 还活着」，心跳还额外带接收链路健康度 ──
-  // 用 onEvent 挂一个**旁路**订阅（不影响主链路）：
-  //   · 任意事件包 → 记账（证明 SnowLuma 进程 + WS 链路还在）；
-  //   · `meta_event/heartbeat` → 读载荷里的 `status.good`。**这是主信号**：
-  //     SnowLuma 每 30 秒无条件发一次心跳，而 good = online && receiveHealthy 是它对
-  //     「QQ → hook → 我」这条接收链路的自评（实测核对过 1.14.9 运行时源码）。
-  //     免费、及时，且**不依赖较新的运行时**。
-  // 注册失败不影响主链路（不同 SDK 版本的订阅方法可能不同），所以整体包在 try 里。
-  try {
-    bot.onEvent((event) => {
-      const post = event?.post_type;
-      noteUpstreamPacket(post
-        ? `${post}${event.notice_type ? `/${event.notice_type}` : ''}${event.meta_event_type ? `/${event.meta_event_type}` : ''}${event.message_type ? `/${event.message_type}` : ''}`
-        : 'event');
-      if (post === 'meta_event' && event?.meta_event_type === 'heartbeat') {
-        // status 未在 SDK 类型里声明（OneBotMetaEvent 只声明 meta_event_type），
-        // 但 OneBotBaseEvent 是 JsonObject，读取合法。
-        noteReceiveHealth(event.status?.good, 'heartbeat');
-        if (typeof event.status?.online === 'boolean') snowlumaHealth.accountOnline = event.status.online;
-        reportSnowlumaHealth();
-      }
-    });
-  } catch (error) {
-    log(`（上游事件旁路订阅不可用，健康检测退化：${error?.message ?? error}）`);
-  }
-
-  // SnowLuma 1.14.17 起新增 bot_status（账号会话边沿）。老运行时不会发这个事件，
-  // 所以它只是加分项：收到就记下来，收不到不影响其它判断。
-  try {
-    bot.onBotStatus((event) => {
-      noteUpstreamPacket('notice/bot_status');
-      const sub = String(event?.sub_type ?? '');
-      snowlumaHealth.accountOnline = sub === 'online';
-      if (sub === 'offline') {
-        log('⚠️ SnowLuma 报告 QQ 账号会话已离线（bot_status: offline）—— QQ 侧掉线或被顶号，'
-          + '在重新登录之前群里不会有任何消息进来。');
-      } else if (sub === 'online') {
-        log('SnowLuma 报告 QQ 账号会话已上线（bot_status: online）');
-      }
-    });
-  } catch (error) {
-    log(`（bot_status 订阅不可用（SnowLuma 运行时较旧？）：${error?.message ?? error}）`);
-  }
-
-  bot.on('open', () => {
-    // 用实际连接地址（自愈后可能与 config 里的初值不同，别打印过期的那个）
-    const connectedUrl = bot.url ?? cfg.snowluma.wsUrl;
-    snowlumaHealth.connected = true;
-    log(`SnowLuma 已连接：${connectedUrl}`);
-    // 「已连接」只说明与 SnowLuma 的 WebSocket 通了，**不说明 QQ 侧收得到消息** ——
-    // 这个区别见 startSnowlumaWatch 的说明。这里顺手把上游健康快照刷一次。
-    void pollSnowlumaStatus();
-    // 读取机器人昵称（用于社交模式"被提到"识别）；重连后也会刷新
-    bot.getLoginInfo().then((login) => {
-      if (login?.nickname) {
-        selfNickname = String(login.nickname).toLowerCase();
-        selfDisplayName = String(login.nickname).trim();
-        log(`机器人昵称: ${login.nickname}`);
-      }
-      if (login?.user_id != null) selfUserId = String(login.user_id);
-    }).catch(() => {});
-    // 连接成功后顺手确认一下 token 是否已跟当前账号对齐；不一致就写回 config.json，
-    // 让 MCP 工具（另一个进程）也能拿到正确的 token。
-    void syncTokenToFile();
-  });
-
-  /**
-   * SnowLuma 恢复连接时自愈 accessToken。
-   *
-   * 为什么需要：SnowLuma 的 OneBot 配置按账号分文件（config/onebot_<QQ号>.json），
-   * 每个账号 token 不同。换账号登录后，config.json 里的旧 token 会 401/连不上，
-   * 而 SDK 的重连会一直用**构造时**那个 token 无限重试 —— 表现为"桥接活着但收发全废"。
-   * 这里在每次重连失败时重新发现当前账号的 token 并热更新，随后自愈。
-   */
-  /**
-   * 应用自愈结果：**HTTP token 与 WS token 是两个不同的值**。
-   *   - cfg.snowluma.accessToken → HTTP 调用（发语音、fetch_ptt_text、get_msg 等）与写回 config.json
-   *   - bot.accessToken          → WebSocket 连接（桥接的主链路，端口 3001）
-   * 只修其中一个的话，桥接仍会以 1006 反复重连（实测踩过）。
-   */
-  async function applyHealedTokens(r) {
-    // ⚠️ 端点跟随是可关的（`snowluma.followDiscoveredEndpoint: false`），默认保持原行为。
-    //
-    // 为什么需要这个开关：自愈会拿 `discoverSnowLumaConnection()` **发现到的** wsUrl
-    // 覆盖掉配置里的值，并写回 config.json。这在"换了 QQ 账号所以端口变了"的主场景下
-    // 是对的（端口确实是 per-account 的），但它**不区分**「用户写的是一个过期值」和
-    // 「用户就是要指向别处」。后果：
-    //   · 想跑第二个实例/指向另一份 SnowLuma 安装（多账号、测试、灰度）时，
-    //     它会静默把端点改回去、连到发现到的那一份 —— 表现为"消息发到了另一个账号/群"，
-    //     或者"我明明指向了 B 却一直在收 A 的消息"，很难归因；
-    //   · 实测踩过：把 wsUrl 指向一个死端口想让它"别连"，启动后仍被改回真实端点并连上。
-    // 关掉后仅更新与配置端点一致的 token，不能把另一实例的凭据套到用户指定的地址。
-    const followEndpoint = cfg.snowluma?.followDiscoveredEndpoint !== false;
-    const sameEndpoint = (a, b) => {
-      try { return new URL(String(a)).href.replace(/\/+$/, '') === new URL(String(b)).href.replace(/\/+$/, ''); }
-      catch { return false; }
+  bot.on('close', info=>log('Milky 事件连接断开（'+(info?.code??info?.reason??'unknown')+'）'));
+  bot.on('backendError', error=>log('Milky 后端错误：'+(error?.message??'unknown')));
+  bot.on('messageEvent', event => {
+    const dispatch = async () => {
+      if(event.post_type==='message') {
+        if(String(event.user_id)===String(event.self_id)) return;
+        const kind=event.message_type;
+        await handleIncoming(kind,kind==='group'?event.group_id:event.peer_id,event,cfg);
+      } else if(event.notice_type==='notify') await handlePokeNotice(event);
+      else if(['group_recall','friend_recall'].includes(event.notice_type)) handleRecallNotice(event);
+      else if(event.notice_type==='bot_status') log('Milky 报告 QQ 账号离线');
     };
-    const acceptHttpToken = followEndpoint || sameEndpoint(r.baseUrl, cfg.snowluma.httpUrl || 'http://127.0.0.1:3000');
-    const acceptWsToken = !!r.wsUrl && typeof r.wsToken === 'string'
-      && (followEndpoint || sameEndpoint(r.wsUrl, cfg.snowluma.wsUrl));
-    const httpToken = acceptHttpToken ? r.token : cfg.snowluma.accessToken;
-    const wsToken = (acceptWsToken ? r.wsToken : bot.accessToken) || undefined;
-    const wsUrl = followEndpoint && acceptWsToken ? r.wsUrl : cfg.snowluma.wsUrl;
-    const wsChanged = bot.accessToken !== wsToken || bot.url !== wsUrl;
-    bot.accessToken = wsToken;
-    // 端口也是 per-account 的（实测：换账号后 WS 从 3001 之类变到别的端口），
-    // 只换 token 不换 URL 会一直 1006 重连。
-    bot.url = wsUrl;
-    if (wsChanged) log('🔄 SnowLuma WS 连接已更新');
-    if (acceptHttpToken && cfg.snowluma.accessToken !== httpToken) {
-      log('🔄 SnowLuma HTTP token 已更新');
-      cfg.snowluma.accessToken = httpToken;
-    }
-    if (!acceptHttpToken || !acceptWsToken) {
-      log('   已按 snowluma.followDiscoveredEndpoint=false 忽略其他端点及其凭据');
-    }
-    // 把确认可用的端点写回 config.json：下次启动直接就对了，不用再自愈一遍。
-    // ⚠️ 必须在**改 cfg 之前**算出要写什么，但写文件时对照的是**文件里**的旧值 ——
-    //    这里显式传 wsUrl，且不依赖 cfg 的内存值来判断"是否需要写"。
-    // 关掉端点跟随时不写 URL：否则"我设了别处"这件事会被自愈持久化地抹掉。
-    cfg.snowluma.wsUrl = wsUrl;
-    if (followEndpoint && r.baseUrl) cfg.snowluma.httpUrl = r.baseUrl;
-    try {
-      const w = persistSnowLumaEndpoint(path.join(ROOT, 'config.json'), {
-        ...(acceptHttpToken ? { accessToken: httpToken } : {}),
-        ...(followEndpoint ? { wsUrl, httpUrl: r.baseUrl } : {})
-      });
-      if (w.updated) log(`   已写回 config.json：${Object.keys(w.changed).join(' / ')}`);
-      else log('   config.json 端点已是最新，无需改写');
-    } catch (error) {
-      log(`   ⚠️ 写回 config.json 失败：${error?.message ?? error}`);
-    }
-    // 更新了就让 SDK 立刻用新参数重连（否则要等下一轮退避，最长要好几秒）
-    if (wsChanged) {
-      try { bot.close(1000, 'token-refresh'); } catch {}
-      try { bot.connect(); } catch {}
-    }
-    return wsChanged;
-  }
-
-  /** 只写文件、不动物件（连接已成功时用）。 */
-  async function syncTokenToFile() {
-    try {
-      const r = persistToken(path.join(ROOT, 'config.json'), cfg.snowluma.accessToken ?? '');
-      // 只记「已写回」，不打印 token 片段：日志会被贴进 issue / 截图，
-      // 前 4 个字符同样是凭据的一部分（CWE-532，见 PR #13）。
-      if (r.updated) log('🔄 已把当前 token 写回 config.json');
-    } catch {}
-  }
-
-  let tokenHealAt = 0;
-  async function healTokenIfStale(reason) {
-    const now = Date.now();
-    if (now - tokenHealAt < 10000) return;   // 节流：close 事件会连续触发
-    tokenHealAt = now;
-    try {
-      const r = await discoverSnowLumaConnection({ cfg, timeoutMs: 4000 });
-      if (!r.ok) {
-        log(`⚠️ token 自愈失败（${reason}）：${r.error}`);
-        return;
-      }
-      await applyHealedTokens(r);
-      log(`   自愈完成：账号 ${r.self?.user_id ?? '?'}（${reason}）`);
-    } catch (error) {
-      log(`⚠️ token 自愈异常：${error?.message ?? error}`);
-    }
-  }
-
-  bot.on('close', (info) => {
-    snowlumaHealth.connected = false;
-    log(`SnowLuma 连接断开（code=${info?.code ?? '?'}），重连中…`);
-    // 连不上时最常见的原因就是换了 QQ 账号 → token 变了；顺手自愈。
-    // 注意 1006 在**每次启动**都可能出现一次：HTTP token 与 WS token 是两个不同的值，
-    // config.json 里存的是前者，WS 需要用自愈发现的那个（详见 bot.connect() 处的说明）。
-    void healTokenIfStale(`close code=${info?.code ?? '?'}`);
+    void dispatch().catch(error=>log('处理 Milky 事件失败：'+(error?.message??'unknown')));
   });
-  bot.on('error', (error) => {
-    // SDK 在 WS 升级被拒（401 / 建连失败）时可能**只 emit error、不 emit close**，
-    // 于是挂在 close 上的 token 自愈永远不会触发 —— 表现为「桥接活着但收发全废」，
-    // 用户只能靠手工改 token 绕过去（issue #19）。这里同样尝试一次（内部有 10s 节流）。
-    const detail = error && typeof error === 'object'
-      ? [error.code, error.message, error.reason, error.type].filter(Boolean).join(' | ') || JSON.stringify(error)
-      : String(error ?? '');
-    log(`SnowLuma 错误：${detail || '(无详情)'}`);
-    void healTokenIfStale(`error ${detail}`.trim().slice(0, 200));
-  });
-
-  // SnowLuma 尚未就绪时不阻塞桥接启动：SDK 自带后台重连，DSH 侧照常连接。
-  bot.connect().catch((error) => {
-    // 说明为什么"第一次连不上"在这里几乎是**必然**的，避免用户把它当成故障：
-    // SnowLuma 的 **HTTP token（默认 3000）与 WS token（默认 3001）是两个不同的值**
-    // （实测：同一个账号，两者不同；config.json 只能存一个，存的是 HTTP 那个）。
-    // 所以 WS 首次连接通常会被拒 → close(1006) → 触发 token 自愈（重新发现 WS token）
-    // → 重连成功后才是「SnowLuma 已连接」。若 homeDir 没配/被移动/读不到 SnowLuma 的
-    // config/onebot_<QQ>.json，自愈就无从下手，这时才会一直连不上 —— 那种情况请查
-    // 日志里的「token 自愈失败」与 config.json 的 snowluma.homeDir。
-    log(`SnowLuma 首次连接未成功（将在后台自动重连并尝试自愈 WS token）: ${error?.message ?? error}`);
-  });
-  log('桥接已启动。按 Ctrl+C 退出。');
-  // 预热表情库：启动时同步一次 QQ 收藏表情，失败不阻塞（AI 首次调用工具时还会再试）。
-  if (cfg.socialV2?.sticker?.enabled !== false) {
-    syncStickerLibrary(true).catch((error) => log('启动预热表情库失败:', error?.message ?? error));
-  }
+  bot.start();
+  log('Milky 桥接已启动。按 Ctrl+C 退出。');
   startDshWatch();
-  startSnowlumaWatch();
+  startMilkyWatch();
   startConsoleServer();
 
   await pumpMux();
@@ -13013,12 +11999,10 @@ async function main() {
 process.on('SIGINT', () => {
   log('退出中…');
   saveState();
-  releaseLock();
   process.exit(0);
 });
 process.on('SIGTERM', () => {
   saveState();
-  releaseLock();
   process.exit(0);
 });
 process.on('unhandledRejection', (error) => {
@@ -13028,7 +12012,7 @@ process.on('unhandledRejection', (error) => {
 /**
  * 未捕获异常兜底。
  *
- * 为什么必须有：`log()` 是从 SnowLuma SDK 的 socket 事件回调里被调用的，而 SDK 的
+ * 为什么必须有：`log()` 是从 Milky event client 的 socket 事件回调里被调用的，而 SDK 的
  * emitter 逐个调用监听器、不做任何保护。stdout 的读者（守护 cmd 窗口）一旦消失，
  * `console.log` 会抛 EPIPE —— 这个异常会一路穿过 log() → 监听器 → emit → socket 回调，
  * 变成 uncaughtException。没有兜底的话整个 24/7 进程直接死掉且不留堆栈，
@@ -13037,7 +12021,6 @@ process.on('unhandledRejection', (error) => {
 process.on('uncaughtException', (error) => {
   try { log('致命异常（进程即将退出）:', error?.stack ?? error?.message ?? error); } catch {}
   try { saveState(); } catch {}
-  releaseLock();
   process.exit(1);
 });
 process.on('exit', () => releaseLock());

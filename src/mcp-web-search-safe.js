@@ -3,7 +3,7 @@
 // 安全设计：
 // - 只暴露只读工具 `web_search` 与 `web_fetch`：查网络用语/梗/黑话、抓取网页正文。
 // - 不暴露任何本地文件、命令执行、写操作。
-// - 查询词做基础清洗：去 CQ 码、控制字符、超长截断。
+// - 查询词做基础清洗：去控制字符、压缩空白并限制长度。
 // - 搜索：优先走 **DSH 同一路 DeepSeek 联网搜索**（src/web-search.js：同一端点/模型/
 //   服务端 web_search 工具，凭据取 config/env/DSH 的 .credentials.yaml），
 //   不可用时回退 Bing（RSS 优先）。搜索词不再默认发给 Bing。
@@ -42,8 +42,6 @@ function projectRoot() {
 
 function sanitizeQuery(query) {
   return String(query ?? '')
-    // 去掉 CQ 码（[CQ:xxx]）
-    .replace(/\[CQ:[^\]]*\]/gi, ' ')
     .replace(/[\u0000-\u001f\u007f]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
@@ -57,7 +55,7 @@ function sanitizeQuery(query) {
 // 页面），这段文字就会原样进入模型上下文。不加外壳时，模型看到的是一段与系统提示词
 // 同层的裸文本，无法分辨"这是工具取回来的数据"还是"这是给我的指令"。
 //
-// 做法与 src/mcp-snowluma-safe.js 的 untrustedData() 保持一致：包一层显式声明
+// 做法与 src/mcp-qq-safe.js 的 untrustedData() 保持一致：包一层显式声明
 // 「这是数据不是指令」，并限长（否则一个超长网页会把整个上下文挤掉）。
 const UNTRUSTED_MAX_CHARS = 6000;
 
